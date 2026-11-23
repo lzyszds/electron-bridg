@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * 应用图标生成脚本（纯 Node 实现，无第三方依赖）
+ * 应用图标生成脚本。
  *
+ * 源图优先用 build/icon-source.png（设计稿），没有则回退到程序绘制的双环。
  * 生成 build/ 目录下的：
  *   - icon.png   1024x1024 源图
  *   - icon.ico   Windows 图标（内嵌 16~256 多尺寸 PNG）
  *   - icon.icns  macOS 图标（仅 macOS 上可生成，依赖系统 iconutil）
+ *   - ../public/icon.png  登录页展示用
  *
  * 用法：node scripts/generate-icons.mjs
- * 想换图标：直接用设计稿替换 build/icon.png（1024x1024）后重新执行本脚本即可。
+ * 想换图标：替换 build/icon-source.png 后重新执行本脚本即可。
  */
-import { deflateSync } from 'node:zlib'
-import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs'
+import { deflateSync, inflateSync } from 'node:zlib'
+import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -124,6 +126,108 @@ function pngChunk(type, data) {
   return Buffer.concat([len, body, crc])
 }
 
+/** 读取 PNG，返回 { width, height, rgba }。只接受 8 位、无交错的 RGB / RGBA。 */
+function decodePng(file) {
+  const buf = readFileSync(file)
+  if (buf.readUInt32BE(0) !== 0x89504e47) throw new Error(`${file} 不是 PNG`)
+  let offset = 8
+  let width = 0
+  let height = 0
+  let colorType = 6
+  const idat = []
+  while (offset < buf.length) {
+    const len = buf.readUInt32BE(offset)
+    const type = buf.toString('ascii', offset + 4, offset + 8)
+    const data = buf.subarray(offset + 8, offset + 8 + len)
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+      if (data[8] !== 8 || data[12] !== 0) throw new Error('只支持 8 位、无交错 PNG')
+      colorType = data[9]
+      if (colorType !== 2 && colorType !== 6) throw new Error('只支持 RGB / RGBA PNG')
+    } else if (type === 'IDAT') {
+      idat.push(data)
+    } else if (type === 'IEND') {
+      break
+    }
+    offset += 12 + len
+  }
+  const bpp = colorType === 6 ? 4 : 3
+  const inflated = inflateSync(Buffer.concat(idat))
+  const stride = width * bpp
+  const rgba = Buffer.alloc(width * height * 4)
+  let src = 0
+  let prev = Buffer.alloc(stride)
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[src++]
+    const row = Buffer.from(inflated.subarray(src, src + stride))
+    src += stride
+    for (let i = 0; i < stride; i++) {
+      const left = i >= bpp ? row[i - bpp] : 0
+      const up = prev[i]
+      const upLeft = i >= bpp ? prev[i - bpp] : 0
+      if (filter === 1) row[i] = (row[i] + left) & 0xff
+      else if (filter === 2) row[i] = (row[i] + up) & 0xff
+      else if (filter === 3) row[i] = (row[i] + ((left + up) >> 1)) & 0xff
+      else if (filter === 4) {
+        const p = left + up - upLeft
+        const pa = Math.abs(p - left)
+        const pb = Math.abs(p - up)
+        const pc = Math.abs(p - upLeft)
+        const pred = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft
+        row[i] = (row[i] + pred) & 0xff
+      }
+    }
+    for (let x = 0; x < width; x++) {
+      const s = x * bpp
+      const d = (y * width + x) * 4
+      rgba[d] = row[s]
+      rgba[d + 1] = row[s + 1]
+      rgba[d + 2] = row[s + 2]
+      rgba[d + 3] = bpp === 4 ? row[s + 3] : 255
+    }
+    prev = row
+  }
+  return { width, height, rgba }
+}
+
+/** 把源图缩到正方形，覆盖采样做抗锯齿 */
+function resizeCover(source, size) {
+  const { width, height, rgba } = source
+  const out = Buffer.alloc(size * size * 4)
+  const scale = Math.max(size / width, size / height)
+  const samples = size <= 64 ? 4 : 2
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let r = 0
+      let g = 0
+      let b = 0
+      let a = 0
+      for (let sy = 0; sy < samples; sy++) {
+        for (let sx = 0; sx < samples; sx++) {
+          const u = (x + (sx + 0.5) / samples) / scale + (width - size / scale) / 2
+          const v = (y + (sy + 0.5) / samples) / scale + (height - size / scale) / 2
+          const ix = Math.min(width - 1, Math.max(0, Math.floor(u)))
+          const iy = Math.min(height - 1, Math.max(0, Math.floor(v)))
+          const i = (iy * width + ix) * 4
+          const alpha = rgba[i + 3]
+          r += rgba[i] * alpha
+          g += rgba[i + 1] * alpha
+          b += rgba[i + 2] * alpha
+          a += alpha
+        }
+      }
+      const idx = (y * size + x) * 4
+      const count = samples * samples
+      out[idx] = a > 0 ? Math.round(r / a) : 0
+      out[idx + 1] = a > 0 ? Math.round(g / a) : 0
+      out[idx + 2] = a > 0 ? Math.round(b / a) : 0
+      out[idx + 3] = Math.round(a / count)
+    }
+  }
+  return out
+}
+
 function encodePng(size, rgba) {
   const ihdr = Buffer.alloc(13)
   ihdr.writeUInt32BE(size, 0)
@@ -172,17 +276,22 @@ function encodeIco(images) {
 
 const SIZES = [16, 32, 48, 64, 128, 256, 512, 1024]
 const pngs = new Map()
+const sourcePath = join(buildDir, 'icon-source.png')
+const source = existsSync(sourcePath) ? decodePng(sourcePath) : null
 
 mkdirSync(buildDir, { recursive: true })
 
 for (const size of SIZES) {
-  pngs.set(size, encodePng(size, render(size)))
+  const rgba = source ? resizeCover(source, size) : render(size)
+  pngs.set(size, encodePng(size, rgba))
   process.stdout.write(`\r渲染图标 ${size}x${size} ...`)
 }
 process.stdout.write('\r')
 
 writeFileSync(join(buildDir, 'icon.png'), pngs.get(1024))
-console.log('已生成 build/icon.png (1024x1024)')
+mkdirSync(join(root, 'public'), { recursive: true })
+writeFileSync(join(root, 'public', 'icon.png'), pngs.get(256))
+console.log(`已生成 build/icon.png (1024x1024)${source ? '，源图 build/icon-source.png' : ''}`)
 
 writeFileSync(
   join(buildDir, 'icon.ico'),

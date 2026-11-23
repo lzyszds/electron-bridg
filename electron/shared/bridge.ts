@@ -9,6 +9,8 @@ export const BRIDGE_CHANNELS = {
   OPEN_EXTERNAL: 'bridge:open-external',
   HTTP_REQUEST: 'bridge:http-request',
   SELECT_FILE: 'bridge:select-file',
+  /** 选中本地文件后走「三步走」S3 预签名直传，返回可访问的图片 URL */
+  UPLOAD_FILE: 'bridge:upload-file',
   SAVE_IMAGE: 'bridge:save-image',
   GET_NODE_CONFIG: 'bridge:get-node-config',
   /** H5 登录后没有钱包 token：刷新钱包会话并返回给 H5 内存态凭据 */
@@ -31,6 +33,16 @@ export interface SaveImagePayload {
   base64?: string
   blob?: number[]
   name?: string
+}
+
+/** uploadFile handler 的请求载荷：本地文件绝对路径 */
+export interface UploadFilePayload {
+  filePath: string
+}
+
+/** uploadFile handler 的返回：上传完成后的可访问 URL */
+export interface UploadFileResult {
+  url: string
 }
 
 export interface NodeConfigResult {
@@ -61,6 +73,7 @@ export interface BridgeApi {
   openExternal: (url: string) => Promise<void>
   httpRequest: (payload: HttpRequestPayload) => Promise<HttpResponseResult>
   selectFile: (allowList?: string[]) => Promise<string | null>
+  uploadFile: (payload: UploadFilePayload) => Promise<UploadFileResult>
   saveImage: (payload: SaveImagePayload) => Promise<void>
   getNodeConfig: () => Promise<NodeConfigResult>
   /** 刷新钱包会话，返回 { token, secretKey }；失败时 token 为空 */

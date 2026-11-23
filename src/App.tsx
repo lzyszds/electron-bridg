@@ -34,6 +34,9 @@ import {
 } from './components/ui/select'
 import LoginPage from './components/LoginPage'
 import { EnvSwitchConfirmDialog } from './components/EnvSwitchConfirmDialog'
+import PaymentPasswordDialog, {
+  type PaymentPasswordRequest
+} from './components/PaymentPasswordDialog'
 import {
   Zap,
   ArrowLeft,
@@ -86,6 +89,15 @@ function App() {
   const [canGoForward, setCanGoForward] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [bridgeReady, setBridgeReady] = useState(false)
+  const [paymentRequest, setPaymentRequest] = useState<PaymentPasswordRequest | null>(null)
+  const paymentResolverRef = useRef<((pin: string | null) => void) | null>(null)
+
+  const settlePayment = useCallback((pin: string | null) => {
+    const resolve = paymentResolverRef.current
+    paymentResolverRef.current = null
+    setPaymentRequest(null)
+    resolve?.(pin)
+  }, [])
 
   // 模块切换与环境记忆状态
   const [envMode, setEnvMode] = useState<EnvMode>('prod')
@@ -581,6 +593,12 @@ function App() {
     registerHandlers(bridge, {
       getWebview: () => webviewRef.current,
       getConfig: () => useBridgeStore.getState(),
+      requestPaymentPassword: (prompt) =>
+        new Promise((resolve) => {
+          paymentResolverRef.current?.(null)
+          paymentResolverRef.current = (pin) => resolve(pin ? { pin } : null)
+          setPaymentRequest(prompt)
+        }),
       log: (message, detail) =>
         addLog({ source: 'system', level: 'system', message, detail }),
       logWire: (entry) =>
@@ -1308,6 +1326,13 @@ function App() {
           onSaved={handleSettingsSaved}
         />
       )}
+
+      <PaymentPasswordDialog
+        open={!!paymentRequest}
+        request={paymentRequest}
+        onConfirm={(pin) => settlePayment(pin)}
+        onCancel={() => settlePayment(null)}
+      />
 
       {/* 环境切换二次确认提醒弹窗 */}
       <EnvSwitchConfirmDialog

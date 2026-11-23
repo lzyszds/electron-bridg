@@ -13,7 +13,9 @@ import {
   type BridgeApi,
   type HttpRequestPayload,
   type HttpResponseResult,
-  type SaveImagePayload
+  type SaveImagePayload,
+  type UploadFilePayload,
+  type UploadFileResult
 } from '../shared/bridge'
 
 // ==================== 类型定义 ====================
@@ -114,6 +116,9 @@ const bridgeApi: BridgeApi = {
 
   selectFile: (allowList?: string[]): Promise<string | null> =>
     ipcRenderer.invoke(BRIDGE_CHANNELS.SELECT_FILE, allowList),
+
+  uploadFile: (payload: UploadFilePayload): Promise<UploadFileResult> =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.UPLOAD_FILE, payload),
 
   saveImage: (payload: SaveImagePayload): Promise<void> =>
     ipcRenderer.invoke(BRIDGE_CHANNELS.SAVE_IMAGE, payload),

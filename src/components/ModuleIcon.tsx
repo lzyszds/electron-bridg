@@ -45,6 +45,7 @@ const MODULE_ICON_MAP: Record<string, LucideIcon> = {
   'asset-token': Coins,
   'asset-topUp': ArrowDownToLine,
   'asset-transfer': ArrowRightLeft,
+  'asset-tokenTransfer': ArrowRightLeft,
   'asset-uCard': CreditCard,
   'asset-bankCard': CreditCard,
 

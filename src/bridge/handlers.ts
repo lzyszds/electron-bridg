@@ -2,6 +2,7 @@ import type { WebviewTag } from 'electron'
 import { JsBridge } from './jsbridge'
 import { DEFAULT_PUB_KEY, type BridgeConfig, type ElectronWirePayload, type LogLevel } from './types'
 import { getDeviceProfile, type DevicePlatform } from './device-profiles'
+import { md5Hex } from '../lib/md5'
 import type { HttpResponseResult } from '../../electron/shared/bridge'
 import type { WsMessageEvent, WsStatusEvent } from '../../electron/shared/ws'
 
@@ -43,6 +44,18 @@ function resolveTimeZoneOffset(): string {
   }
 }
 
+/** goPayment 弹窗展示用的字段，明文密码不经过这里 */
+export interface PaymentPrompt {
+  title: string
+  amount: string
+  symbol: string
+}
+
+export interface PaymentPromptResult {
+  /** 用户输入的资金密码明文，仅用于当场计算 MD5，调用方不得落日志 */
+  pin: string
+}
+
 export interface HandlerDeps {
   /** 获取当前 webview 实例 */
   getWebview: () => WebviewTag | null
@@ -50,6 +63,11 @@ export interface HandlerDeps {
   getConfig: () => BridgeConfig
   /** 记录系统日志 */
   log: (message: string, detail?: unknown) => void
+  /**
+   * 拉起支付密码弹窗。
+   * 返回用户输入的明文 PIN；用户取消时 resolve null。
+   */
+  requestPaymentPassword?: (prompt: PaymentPrompt) => Promise<PaymentPromptResult | null>
   /** 记录 Electron 方向的完全体请求/响应报文 */
   logWire?: (entry: {
     action: string
@@ -121,6 +139,32 @@ function extractUrl(data: unknown): string | undefined {
 function resolvePlatform(config: BridgeConfig): DevicePlatform {
   if (config.auth.platform !== 'auto') return config.auth.platform
   return getDeviceProfile(config.deviceId).platform
+}
+
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * 从 goPayment 入参里抽出弹窗文案。
+ * H5 有两种壳：{ txt, symbol, fixed } 或再套一层 { data: { ... } }。
+ */
+function readPaymentPrompt(data: unknown): { prompt: PaymentPrompt; chainSymbol: string } {
+  const outer = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+  const mid = (outer.data && typeof outer.data === 'object' ? outer.data : outer) as Record<string, unknown>
+  const inner = (mid.data && typeof mid.data === 'object' ? mid.data : mid) as Record<string, unknown>
+
+  const fixedChain = readString(inner.fixedChain)
+  return {
+    prompt: {
+      title: readString(inner.txt) || '请输入支付密码',
+      amount: readString(inner.symbol) || readString(inner.price),
+      symbol: readString(inner.fixed)
+    },
+    // chainSymbol 不能是空串，否则开卡接口 virtualcreate 会校验失败（ErrCode: 51）。
+    // 优先取请求里的 fixedChain（如兑换传 fixedChain: 'TRX'），否则默认 'BNB'。
+    chainSymbol: fixedChain || 'BNB'
+  }
 }
 
 function buildAuthData(config: BridgeConfig): Record<string, unknown> {
@@ -250,34 +294,61 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
     }
   })
 
-  // 支付验证（mock 返回成功）
+  // 支付验证：弹出资金密码框，确认后回传 32 位小写 MD5。
+  // 取消时回 VERIFY_FAILD（H5 枚举就是这个拼写），让支付流程按用户取消收口。
+  // 邮箱 / 谷歌验证码仍由 H5 自己弹，这里不收集。
   bridge.registerHandler('goPayment', async (data) => {
     log('[goPayment]', data)
+    const { prompt, chainSymbol } = readPaymentPrompt(data)
+
+    if (!deps.requestPaymentPassword) {
+      log('[goPayment] 未接入支付密码弹窗，按取消处理')
+      return { action: 'VERIFY_FAILD', msg: 'cancelled', data: {} }
+    }
+
+    const result = await deps.requestPaymentPassword(prompt)
+    if (!result?.pin) {
+      log('[goPayment] 用户取消支付密码')
+      return { action: 'VERIFY_FAILD', msg: 'cancelled', data: {} }
+    }
+
+    const password = md5Hex(result.pin)
+    log('[goPayment] 支付密码已确认（已转为 32 位 MD5，明文不记录）')
     return {
       action: 'VERIFY_SUCCESS',
       msg: '',
       data: {
-        password: 'mock-pwd-md5',
+        password,
         coinSymbol: '',
-        chainSymbol: '',
+        chainSymbol,
         emailCode: '',
         googleCode: ''
       }
     }
   })
 
-  // 上传图片（打开文件选择，返回本地路径）
+  // 上传图片（打开文件选择，三步走直传后返回可访问 URL）
   bridge.registerHandler('uploadImage', async (data) => {
     const path = await window.bridge.selectFile(['png', 'jpg', 'jpeg', 'gif', 'webp'])
-    log(`[uploadImage] ${path ?? 'cancelled'}`, data)
-    return { action: 'uploadImage', msg: '', data: path ?? '' }
+    if (!path) {
+      log(`[uploadImage] cancelled`, data)
+      return { action: 'uploadImage', msg: 'cancelled', data: '' }
+    }
+    const { url } = await window.bridge.uploadFile({ filePath: path })
+    log(`[uploadImage] ${url}`, data)
+    return { action: 'uploadImage', msg: '', data: url }
   })
 
-  // 选择图片上传
+  // 选择图片上传（与 uploadImage 一致：选文件后三步走直传，返回可访问 URL）
   bridge.registerHandler('selectImage', async (data) => {
     const path = await window.bridge.selectFile(['png', 'jpg', 'jpeg', 'gif', 'webp'])
-    log(`[selectImage] ${path ?? 'cancelled'}`, data)
-    return path ?? ''
+    if (!path) {
+      log(`[selectImage] cancelled`, data)
+      return ''
+    }
+    const { url } = await window.bridge.uploadFile({ filePath: path })
+    log(`[selectImage] ${url}`, data)
+    return url
   })
 
   // 选择文件

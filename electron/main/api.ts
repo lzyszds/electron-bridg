@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, publicEncrypt, constants } from 'node:crypto'
 import axios, { type AxiosInstance, type InternalAxiosRequestConfig } from 'axios'
 import { v4 as uuidv4 } from 'uuid'
 import pkg from 'node-machine-id'
@@ -77,8 +77,8 @@ requestSkipToken.interceptors.request.use((config: InternalAxiosRequestConfig) =
   }
   config.headers = config.headers ?? {}
   config.headers['operationID'] = uuidv4()
-  config.headers['Version'] = 'android-1.0.0'
-  config.headers['Terminal-Version'] = '1.0.0'
+  config.headers['Version'] = 'android-2.0.19'
+  config.headers['Terminal-Version'] = '2.0.19'
   config.headers['AppType'] = 'QQLink'
   config.headers['DeviceId'] = getMachineId()
   config.headers['Accept-Language'] = 'zh-CN'
@@ -141,6 +141,61 @@ export interface LoginResult {
   verify?: VerifyRequirement
 }
 
+/**
+ * 登录密码 RSA 信封（见《登录密码RSA信封规范》）：
+ *   plainPwd -> md5Hex(小写32) -> RSA_PKCS1v15(utf8(md5Hex)) -> Base64_Std -> "l7k." + payload
+ * 公钥由 IM 独立接口下发（POST /account/login/public_key），不走钱包 getConfig。
+ * 公钥取不到或加密失败时，过渡期降级为裸 MD5，保证仍可登录。
+ */
+const LOGIN_ENVELOPE_TAG = 'l7k.'
+
+/** 各环境登录公钥缓存（按 baseUrl 区分 prod/test），避免每次登录都拉一次 */
+const loginPubKeyCache = new Map<string, string>()
+const loginPubKeyInflight = new Map<string, Promise<string>>()
+
+async function fetchLoginPublicKey(baseUrl: string): Promise<string> {
+  const cached = loginPubKeyCache.get(baseUrl)
+  if (cached) return cached
+  const inflight = loginPubKeyInflight.get(baseUrl)
+  if (inflight) return inflight
+  const task = requestSkipToken
+    .post<any>('/account/login/public_key', {}, { baseURL: baseUrl })
+    .then((r) => {
+      const body = r.data ?? {}
+      const data = body.data ?? body.ResData ?? {}
+      const key = data.publicKey ?? data.pubKey
+      if (typeof key !== 'string' || !key.includes('PUBLIC KEY')) {
+        throw new Error('登录公钥为空或格式异常')
+      }
+      loginPubKeyCache.set(baseUrl, key)
+      return key
+    })
+    .finally(() => {
+      loginPubKeyInflight.delete(baseUrl)
+    })
+  loginPubKeyInflight.set(baseUrl, task)
+  return task
+}
+
+/** 构造登录 password 字段：优先 l7k. RSA 信封，失败回退裸 MD5（过渡期兼容） */
+async function buildLoginPassword(plainPwd: string, baseUrl: string): Promise<string> {
+  const md5Hex = createHash('md5').update(plainPwd, 'utf8').digest('hex')
+  try {
+    const pubKey = await fetchLoginPublicKey(baseUrl)
+    const cipher = publicEncrypt(
+      { key: pubKey, padding: constants.RSA_PKCS1_PADDING },
+      Buffer.from(md5Hex, 'utf8')
+    )
+    return LOGIN_ENVELOPE_TAG + cipher.toString('base64')
+  } catch (err) {
+    console.warn(
+      '[API] 登录公钥获取/加密失败，降级为裸 MD5:',
+      err instanceof Error ? err.message : err
+    )
+    return md5Hex
+  }
+}
+
 export async function login(params: LoginParams): Promise<LoginResult> {
   const cfg = loadConfig()
   const targetEnv = params.envMode || cfg.envMode || 'prod'
@@ -150,10 +205,10 @@ export async function login(params: LoginParams): Promise<LoginResult> {
   const body: Record<string, unknown> = {
     email: params.email ?? '',
     account: params.email ?? '',
-    password: createHash('md5').update(params.password).digest('hex'),
+    password: await buildLoginPassword(params.password, targetBaseUrl),
     platform: 2,
     areaCode: '+86',
-    version: 'android-1.0.0',
+    version: 'android-2.0.19',
     deviceID: getMachineId(),
     deviceType: 'phone'
   }

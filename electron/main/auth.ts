@@ -14,6 +14,8 @@ interface AuthStore {
   secretKey: string
   kbitToken: string
   chatToken: string
+  /** IM token：/object 等 IM 接口鉴权用（与 chatToken / walletToken 都不同） */
+  imToken: string
   /** 私有 WS(美股订单/持仓) 登录用的 appKey / appSecret，仅内存保存（属于敏感凭证，不落盘） */
   kbitAppKey: string
   kbitAppSecret: string
@@ -29,6 +31,7 @@ const defaults: AuthStore = {
   secretKey: '',
   kbitToken: '',
   chatToken: '',
+  imToken: '',
   kbitAppKey: '',
   kbitAppSecret: ''
 }
@@ -160,6 +163,7 @@ export function saveToken(
     secretKey?: string
     kbitToken?: string
     chatToken?: string
+    imToken?: string
   },
   env?: EnvMode
 ) {
@@ -175,7 +179,14 @@ export function saveToken(
   store.secretKey = data.secretKey ?? ''
   store.kbitToken = data.kbitToken ?? ''
   store.chatToken = data.chatToken ?? data.token ?? ''
+  store.imToken = data.imToken ?? ''
   saveStore(store, env)
+}
+
+/** 读取 IM token（/object 等上传类 IM 接口用）。旧数据没有时回退登录 token。 */
+export function getImToken(env?: EnvMode): string {
+  const store = loadStore(env)
+  return store.imToken || store.token
 }
 
 export function getAuthTokens(env?: EnvMode): AuthTokenPayload {

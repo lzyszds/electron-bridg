@@ -33,7 +33,14 @@ export function encryptRequestData(data: Record<string, unknown>, publicKeyPem: 
 export async function fetchPubKey(walletUrl: string): Promise<string> {
   if (cachedPubKey) return cachedPubKey
   if (pubKeyPromise) return pubKeyPromise
-  const headers = buildWalletHeaders()
+  // getConfig 是公开配置：必须带 DeviceId 等设备头，但不能带 Authorization。
+  // 本地若残留已失效 token，服务端会直接返回「token已失效」且 ResData 为空，
+  // 浏览器无鉴权直访则正常 —— 两者差异就在这里。
+  const headers = {
+    ...buildWalletHeaders(),
+    Authorization: '',
+    'Kbit-Token': ''
+  }
   console.log(
     `[Wallet Request Headers] DeviceId=${headers.DeviceId} Deviceld=${headers.Deviceld} platform=${headers.platform} deviceType=${headers.deviceType} Version=${headers.Version} (getConfig 取公钥)`
   )
@@ -50,7 +57,18 @@ export async function fetchPubKey(walletUrl: string): Promise<string> {
     .then((r) => {
       // 兼容大驼峰/小驼峰，线上返回的是 ResData
       const body = r.data ?? {}
-      const key = body.pubKey ?? body.ResData?.pubKey ?? body.data?.pubKey
+      // ResData 可能是对象，也可能是 JSON 字符串
+      const resData =
+        typeof body.ResData === 'string' && body.ResData
+          ? (() => {
+              try {
+                return JSON.parse(body.ResData)
+              } catch {
+                return null
+              }
+            })()
+          : body.ResData
+      const key = body.pubKey ?? resData?.pubKey ?? body.data?.pubKey
       if (!key) {
         console.error('[Wallet] getConfig 未返回 pubKey，响应原文:', JSON.stringify(body))
         throw new Error('getConfig 未返回 pubKey')
@@ -221,7 +239,7 @@ function sanitizeForLog(data: unknown): unknown {
  * （历史上 fetchPubKey 漏了 DeviceId，导致公钥拿不到、钱包链路整体不可用）。
  *
  * 这里刻意伪装成安卓手机端，对齐登录接口已验证可用的写法
- * （api.ts 中 version: 'android-1.0.0' / deviceType: 'phone'）：
+ * （api.ts 中 version: 'android-2.0.19' / deviceType: 'phone'）：
  * 钱包接口若被服务端判为非手机端，会拒绝下发公钥并报「设备ID无效或缺失」。
  */
 export function buildWalletHeaders(): Record<string, string> {
@@ -237,11 +255,11 @@ export function buildWalletHeaders(): Record<string, string> {
     'User-Agent': 'android',
     AppType: 'QQLink',
     'Accept-Language': 'zh-CN',
-    'Terminal-Version': '1.0.0',
+    'Terminal-Version': '2.0.19',
     // Flutter 同时下发 DeviceId 与 Deviceld 两个头（后者结尾为小写 L）
     DeviceId: deviceId,
     Deviceld: deviceId,
-    Version: 'android-1.0.0',
+    Version: 'android-2.0.19',
     // 签名密钥来自 walletToken 内的 userSecret（见 applyWalletSignature）
     'Kbit-Token': `Bearer ${tokens.kbitToken || ''}`
   }
@@ -255,6 +273,14 @@ export function buildWalletHeaders(): Record<string, string> {
  *   3. 生成 X-Timestamp / X-Nonce / X-Signature
  * 没有密钥时只告警不中断，保持原有「失败即返回明文」的行为。
  */
+/** 登录前即可调用的钱包接口：带本地过期 token 会被服务端直接打成「token已失效」 */
+const PUBLIC_WALLET_PATHS = ['/v1/user/sendEmailCode']
+
+function isPublicWalletPath(url?: string): boolean {
+  if (!url) return false
+  return PUBLIC_WALLET_PATHS.some((p) => url.includes(p))
+}
+
 function applyWalletSignature(config: InternalAxiosRequestConfig): void {
   if (config.headers?.['X-Signature']) return
 
@@ -274,20 +300,26 @@ function applyWalletSignature(config: InternalAxiosRequestConfig): void {
   }
 
   const authHeader = config.headers?.['Authorization'] ?? config.headers?.['authorization']
-  const secret = getWalletSignSecret(
-    (typeof authHeader === 'string' ? authHeader : undefined) || tokens.walletToken || tokens.token,
-    tokens.secretKey
-  )
+  const authStr = typeof authHeader === 'string' ? authHeader.trim() : ''
+  // 公开接口故意清空 Authorization 时，不要回落到 store 里的过期 token 取 secret
+  const secret = authStr
+    ? getWalletSignSecret(authStr || tokens.walletToken || tokens.token, tokens.secretKey)
+    : isPublicWalletPath(config.url)
+      ? ''
+      : getWalletSignSecret(tokens.walletToken || tokens.token, tokens.secretKey)
   if (!secret) {
-    console.warn('[Wallet] 未能提取到 HMAC secretKey，无法生成 X-Signature。tokens:', {
-      hasWalletToken: Boolean(tokens.walletToken),
-      hasToken: Boolean(tokens.token),
-      hasSecretKey: Boolean(tokens.secretKey)
-    })
-    return
+    if (!isPublicWalletPath(config.url)) {
+      console.warn('[Wallet] 未能提取到 HMAC secretKey，无法生成 X-Signature。tokens:', {
+        hasWalletToken: Boolean(tokens.walletToken),
+        hasToken: Boolean(tokens.token),
+        hasSecretKey: Boolean(tokens.secretKey)
+      })
+      return
+    }
+    // 登录前发验证码：无会话密钥时仍按空 secret 出签名头，避免请求缺 X-Signature
   }
 
-  const signResult = generateWalletSignature({ data: signData, secret })
+  const signResult = generateWalletSignature({ data: signData, secret: secret || '' })
   config.headers['X-Timestamp'] = String(signResult.timestamp)
   config.headers['X-Nonce'] = signResult.nonce
   config.headers['X-Signature'] = signResult.signature
@@ -307,6 +339,11 @@ walletRequest.interceptors.request.use(async (config: InternalAxiosRequestConfig
   config.headers = config.headers ?? {}
   for (const [key, value] of Object.entries(buildWalletHeaders())) {
     config.headers[key] = value
+  }
+  // 登录安全验证发邮件等公开接口：本地残留的过期 token 会导致「token已失效」
+  if (isPublicWalletPath(config.url)) {
+    config.headers['Authorization'] = ''
+    config.headers['Kbit-Token'] = ''
   }
   const agent = getProxyAgent()
   if (agent) {

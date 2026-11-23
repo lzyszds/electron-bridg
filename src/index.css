@@ -110,6 +110,25 @@
   background: rgba(100, 116, 139, 0.35);
 }
 
+/*
+ * 支付密码弹窗走原生 <dialog>。
+ * 不在 dialog 上无条件写 display，否则会盖掉浏览器的关闭态。
+ */
+.payment-password-dialog {
+  margin: auto;
+  max-height: calc(100vh - 2rem);
+}
+
+.payment-password-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.payment-password-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(15 23 42 / 0.6);
+}
+
 /* 亮色点阵工作室画布背景 */
 .studio-canvas-pattern {
   background-color: #f1f5f9;

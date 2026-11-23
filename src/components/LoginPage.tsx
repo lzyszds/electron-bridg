@@ -257,12 +257,12 @@ function LoginPage({ onLoginSuccess, initialEnvMode, notice }: LoginPageProps) {
 
         {/* 头部 Logo */}
         <div className="p-8 pb-4 text-center">
-          <div className="mb-3 inline-flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 shadow-lg">
-            <span className="text-2xl font-black text-white">Q</span>
-          </div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-            QQLink 桥接调试工具
-          </h1>
+          <img
+            src="/icon.png"
+            alt=""
+            className="mx-auto mb-3 h-16 w-16 rounded-2xl shadow-lg"
+          />
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white">生态调试</h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
             请登录您的 QQLink 账号
           </p>

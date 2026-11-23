@@ -4,7 +4,7 @@
 # 本地打包命令见 package.json 的 build:* 脚本，详细说明见 docs/BUILD.md
 
 appId: com.qqlink.h5-electron-bridge
-productName: QQLink H5 Bridge
+productName: 生态调试
 copyright: Copyright © 2025 qqlink
 
 directories:
@@ -20,8 +20,8 @@ files:
 
 asar: true
 
-# 产物命名：QQLink-H5-Bridge-1.0.0-mac-arm64.dmg
-artifactName: QQLink-H5-Bridge-${version}-${os}-${arch}.${ext}
+# 产物命名：Eco-Debug-1.0.0-mac-arm64.dmg
+artifactName: Eco-Debug-${version}-${os}-${arch}.${ext}
 
 # 网络受限时可切换 Electron 二进制镜像（不改配置，走环境变量即可）：
 # ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npm run build:mac

@@ -50,6 +50,15 @@ export const H5_MODULES: H5Module[] = [
     icon: '🔄'
   },
   {
+    id: 'asset-tokenTransfer',
+    name: '速汇',
+    category: 'asset',
+    categoryName: '资产交易',
+    path: '/tokenTransfer',
+    description: '法币币种速汇、收款人管理与汇款记录',
+    icon: '💸'
+  },
+  {
     id: 'module-ucard',
     name: '银行卡',
     category: 'asset',

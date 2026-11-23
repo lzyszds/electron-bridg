@@ -13,8 +13,10 @@ import { STORE_CHANNELS } from '../shared/types'
 import {
   BRIDGE_CHANNELS,
   type HttpRequestPayload,
-  type SaveImagePayload
+  type SaveImagePayload,
+  type UploadFilePayload
 } from '../shared/bridge'
+import { uploadImageFile } from './upload'
 import { loadConfig, saveConfig, ENV_PRESETS, type AppConfig } from './config'
 import {
   saveToken,
@@ -32,7 +34,9 @@ import {
   encryptRequestData,
   getWalletSignSecret,
   generateWalletSignature,
-  refreshWalletSession
+  refreshWalletSession,
+  getWalletErrCode,
+  getWalletErrMsg
 } from './walletApi'
 import {
   isXueqiuHost,
@@ -50,12 +54,15 @@ const store = new Store({
 let mainWindow: BrowserWindow | null = null
 
 function createWindow(): void {
+  const iconPath = join(__dirname, '../../build/icon.png')
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 700,
     show: false,
+    title: '生态调试',
+    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
     autoHideMenuBar: true,
     webPreferences: {
       preload: existsSync(join(__dirname, '../preload/index.cjs'))
@@ -244,8 +251,8 @@ function registerBridgeIpc(): void {
         if (!hasHeader('Deviceld')) headers['Deviceld'] = deviceId
         if (!hasHeader('AppType')) headers['AppType'] = 'QQLink'
         if (!hasHeader('Accept-Language')) headers['Accept-Language'] = 'zh-CN'
-        if (!hasHeader('Version')) headers['Version'] = 'android-1.0.0'
-        if (!hasHeader('Terminal-Version')) headers['Terminal-Version'] = '1.0.0'
+        if (!hasHeader('Version')) headers['Version'] = 'android-2.0.19'
+        if (!hasHeader('Terminal-Version')) headers['Terminal-Version'] = '2.0.19'
         if (userId && !hasHeader('userId') && !hasHeader('userID')) {
           headers['userId'] = userId
         }
@@ -553,6 +560,41 @@ function registerBridgeIpc(): void {
     }
   )
 
+  // uploadFile handler：读取本地文件后走「三步走」S3 预签名直传，返回可访问 URL
+  ipcMain.handle(
+    BRIDGE_CHANNELS.UPLOAD_FILE,
+    async (_event, payload: UploadFilePayload) => {
+      const filePath = payload?.filePath
+      if (!filePath) throw new Error('uploadFile 缺少 filePath')
+
+      const appConfig = loadConfig()
+      const envMode =
+        appConfig.envMode === 'local'
+          ? appConfig.localBackend || 'test'
+          : appConfig.envMode || 'prod'
+      // /moment/upload/direct 与 qqlink_im_pc 的 requestChat 一致，使用 chatToken。
+      const token = getAuthTokens(envMode).chatToken
+      if (!token) throw new Error('未登录，无法上传图片')
+      if (!appConfig.apiBaseUrl) throw new Error('未配置 apiBaseUrl')
+
+      const userID = getUserID(envMode)
+      console.log(`[Upload] >>> 上传图片 ${filePath} (${envMode})`)
+      try {
+        const result = await uploadImageFile({
+          filePath,
+          baseUrl: appConfig.apiBaseUrl,
+          token,
+          userID
+        })
+        console.log(`[Upload] <<< 上传成功: ${result.url}`)
+        return result
+      } catch (err: any) {
+        console.error('[Upload] 上传失败:', err?.message || err)
+        throw err
+      }
+    }
+  )
+
   // saveImage handler：将 base64/blob 图片保存到用户指定位置
   ipcMain.handle(
     BRIDGE_CHANNELS.SAVE_IMAGE,
@@ -606,7 +648,8 @@ function registerAuthIpc(): void {
             walletToken: result.data.walletToken,
             secretKey: result.data.secretKey,
             kbitToken: result.data.kbitToken,
-            chatToken: chatToken
+            chatToken: chatToken,
+            imToken: (result.data.imToken || result.data.token) as string
           }, targetEnv)
           console.log(`[Auth IPC] 登录成功，Token 已保存到 [${targetEnv}], userID:`, result.data.userID)
           return { success: true, data: { ...result.data, token: chatToken } }
@@ -643,8 +686,9 @@ function registerAuthIpc(): void {
     async (_event, params: { email: string; codeType: number }) => {
       try {
         const result = await sendEmailCode(params)
-        if (result.errCode && result.errCode !== 0) {
-          return { success: false, errMsg: result.errMsg || '发送验证码失败' }
+        const errCode = getWalletErrCode(result)
+        if (errCode !== null && errCode !== 0) {
+          return { success: false, errMsg: getWalletErrMsg(result) }
         }
         return { success: true }
       } catch (error: unknown) {
