@@ -99,10 +99,21 @@ function checkAuthError(status: number, data: unknown): string | null {
     const obj = data as Record<string, unknown>
     const errCode = obj.errCode ?? obj.ErrCode ?? obj.code ?? obj.Code
     const errMsg = String(obj.errMsg ?? obj.ErrMsg ?? obj.errDlt ?? obj.ErrDlt ?? obj.message ?? '')
-
-    // 常见 Token 错误码 (1001: 未登录/Token错误, 1004: Token过期, 401: Unauthorized, -1: 服务端 token 解析失败)
     const codeNum = Number(errCode)
-    if (codeNum === 1001 || codeNum === 1004 || codeNum === 401 || codeNum === -1) {
+
+    // 网络/代理异常不是登录失效：主进程 fetch 失败时返回 { errCode: -1, errMsg: "fetch failed" }，
+    // 若把它当成 token 错误会导致直接清空登录态、闪退回登录页。这里识别为网络错误，不触发登出。
+    const isNetworkError =
+      obj.isNetworkError === true ||
+      (codeNum === -1 &&
+        /fetch failed|proxy request|network|econn|enotfound|etimedout|timeout|socket|tls|ssl|abort|certificate|网络/i.test(
+          errMsg
+        ))
+    if (isNetworkError) return null
+
+    // 常见 Token 错误码 (1001: 未登录/Token错误, 1004: Token过期, 401: Unauthorized)
+    // 注意：不再把 -1 无条件当作 token 错误，-1 多为网络/代理失败。
+    if (codeNum === 1001 || codeNum === 1004 || codeNum === 401) {
       return errMsg || `Token 错误/已过期 (错误码: ${errCode})`
     }
 

@@ -37,6 +37,7 @@ import { EnvSwitchConfirmDialog } from './components/EnvSwitchConfirmDialog'
 import PaymentPasswordDialog, {
   type PaymentPasswordRequest
 } from './components/PaymentPasswordDialog'
+import LogoutConfirmDialog from './components/LogoutConfirmDialog'
 import {
   Zap,
   ArrowLeft,
@@ -91,6 +92,11 @@ function App() {
   const [bridgeReady, setBridgeReady] = useState(false)
   const [paymentRequest, setPaymentRequest] = useState<PaymentPasswordRequest | null>(null)
   const paymentResolverRef = useRef<((pin: string | null) => void) | null>(null)
+  const [logoutConfirm, setLogoutConfirm] = useState<{
+    open: boolean
+    reason: string
+    detail?: unknown
+  } | null>(null)
 
   const settlePayment = useCallback((pin: string | null) => {
     const resolve = paymentResolverRef.current
@@ -476,10 +482,25 @@ function App() {
   const handleAuthExpired = useCallback(
     (reason?: string) => {
       console.warn('[App] 登录凭据失效:', reason)
-      resetAuthState(reason || '接口鉴权失败')
+      // 强制退出前先弹出确认框，让用户选择“重新登录”或“查看报错日志退出原因”
+      setLogoutConfirm({
+        open: true,
+        reason: reason || '接口鉴权失败',
+        detail: reason
+      })
     },
-    [resetAuthState]
+    []
   )
+
+  const handleLogoutRelogin = useCallback(() => {
+    setLogoutConfirm(null)
+    resetAuthState('用户选择重新登录')
+  }, [resetAuthState])
+
+  const handleLogoutViewLogs = useCallback(() => {
+    setLogoutConfirm(null)
+    resetAuthState('用户查看报错日志后退出')
+  }, [resetAuthState])
 
   // ===== 切换选中的 H5 模块并持久化记忆 =====
   const handleSelectModule = useCallback(
@@ -1333,6 +1354,16 @@ function App() {
         onConfirm={(pin) => settlePayment(pin)}
         onCancel={() => settlePayment(null)}
       />
+
+      {logoutConfirm && (
+        <LogoutConfirmDialog
+          open={logoutConfirm.open}
+          reason={logoutConfirm.reason}
+          detail={logoutConfirm.detail}
+          onRelogin={handleLogoutRelogin}
+          onViewLogsAndLogout={handleLogoutViewLogs}
+        />
+      )}
 
       {/* 环境切换二次确认提醒弹窗 */}
       <EnvSwitchConfirmDialog

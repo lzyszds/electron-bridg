@@ -441,7 +441,13 @@ function registerBridgeIpc(): void {
         return {
           status: 500,
           statusText: 'Internal Error',
-          data: { errCode: -1, errMsg: err?.message || 'Proxy request error' },
+          // isNetworkError 用于区分「网络/代理失败」与「真正的 token 失效」：
+          // H5 侧 checkAuthError 见到该标记只提示网络异常，不会清空登录态。
+          data: {
+            errCode: -1,
+            errMsg: err?.message || 'Proxy request error',
+            isNetworkError: true
+          },
           headers: {},
           timeMs: duration,
           sizeBytes: 0,
