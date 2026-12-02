@@ -196,7 +196,7 @@ function App() {
       }
 
       // 本地开关是并联的：进入主界面时若它开着，H5 来源必须是 localhost，
-      // 否则会出现「环境显示测试+本地，地址栏却是 module.qqlink.buzz」的矛盾状态
+      // 否则会出现「环境显示测试+本地，地址栏却是 module.vmorw.com」的矛盾状态
       const localOn = localStorage.getItem(LOCAL_ENABLED_KEY) === '1'
       if (localOn) {
         targetBase = ENV_MODES.local.h5BaseUrl

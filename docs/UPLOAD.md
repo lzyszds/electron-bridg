@@ -75,7 +75,7 @@ H5 (webview)
 - 鉴权：**`chatToken`**，放在 header `token`。
 - 返回：`data.urls[0].url`。
 
-base 地址：`apiBaseUrl`（test 环境 = `https://chat.qqlink.buzz/chat`），与 `qqlink_im_pc` 的 `VITE_CHAT_URL`（`https://{domain}/chat`）一致。
+base 地址：`apiBaseUrl`（test 环境 = `https://chat.vmorw.com/chat`），与 `qqlink_im_pc` 的 `VITE_CHAT_URL`（`https://{domain}/chat`）一致。
 
 ---
 
@@ -136,7 +136,7 @@ imToken 存在，iat ≈ 登录时刻，且早于本机当前时间数分钟（�
 
 ## 六、待确认 / 需要后端配合
 
-客户端已按 `qqlink_im_pc` 的请求方式对齐，继续在客户端改 token 已无法解决 403。需要后端/运维确认测试环境 `chat.qqlink.buzz` 的相关配置：
+客户端已按 `qqlink_im_pc` 的请求方式对齐，继续在客户端改 token 已无法解决 403。需要后端/运维确认测试环境 `chat.vmorw.com` 的相关配置：
 
 1. **Cloudflare/WAF 是否放行** `POST /chat/moment/upload/direct` 这类 multipart 请求；
 2. 是否按 **UA / 出口 IP / Origin / Referer** 做了拦截；

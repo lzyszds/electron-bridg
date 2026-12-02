@@ -262,15 +262,15 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
 
                   <div
                     onClick={() => {
-                      const nextBase = 'https://module.qqlink.buzz'
+                      const nextBase = 'https://module.vmorw.com'
                       const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
                       const nextUrl = buildModuleUrl(nextBase, selectedMod.path, cfg.locale, cfg.withDebugParams)
                       setCfg({
                         ...cfg,
                         envMode: 'test',
                         h5BaseUrl: nextBase,
-                        walletUrl: 'https://api.qqlink.buzz',
-                        apiBaseUrl: 'https://chat.qqlink.buzz/chat',
+                        walletUrl: 'https://api.vmorw.com',
+                        apiBaseUrl: 'https://chat.vmorw.com/chat',
                         webviewUrl: nextUrl
                       })
                     }}
@@ -290,7 +290,7 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                       </span>
                     </div>
                     <span className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                      https://module.qqlink.buzz (全桥接)
+                      https://module.vmorw.com (全桥接)
                     </span>
                   </div>
                 </div>

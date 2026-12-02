@@ -21,7 +21,7 @@ const cfg = JSON.parse(readFileSync(CFG, 'utf8'))
 const token = auth.chatToken || ''
 const showSecret = process.argv.includes('--show-secret')
 const userID = auth.userID || ''
-const apiBase = (cfg.apiBaseUrl || 'https://chat.qqlink.buzz/chat').replace(/\/+$/, '')
+const apiBase = (cfg.apiBaseUrl || 'https://chat.vmorw.com/chat').replace(/\/+$/, '')
 
 if (!token) {
   console.error('auth_test.json 里没有 chatToken，请先登录')

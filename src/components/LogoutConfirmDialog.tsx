@@ -37,7 +37,6 @@ export default function LogoutConfirmDialog({
       // 强制退出前不允许通过 ESC 或点击背景直接关闭，用户必须做选择
       onClose={(event) => event.preventDefault()}
     >
-      <div className="fixed inset-0 bg-black/40 backdrop-blur-sm" />
       <div
         className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
       >

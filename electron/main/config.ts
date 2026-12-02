@@ -30,11 +30,11 @@ export const ENV_PRESETS: Record<EnvMode, EnvPreset> = {
     mode: 'test',
     label: '测试环境 (test)',
     tag: 'TEST',
-    h5BaseUrl: 'https://module.qqlink.buzz',
-    walletUrl: 'https://api.qqlink.buzz',
-    apiBaseUrl: 'https://chat.qqlink.buzz/chat',
+    h5BaseUrl: 'https://module.vmorw.com',
+    walletUrl: 'https://api.vmorw.com',
+    apiBaseUrl: 'https://chat.vmorw.com/chat',
     nodeConfigUrl: 'https://qqlink.obs.ap-southeast-3.myhuaweicloud.com/configQQLinkTest.txt',
-    nodeConfigContent: 'qqlink.buzz,qqlink.buzz'
+    nodeConfigContent: 'vmorw.com,vmorw.com'
   },
   local: {
     mode: 'local',
@@ -42,10 +42,10 @@ export const ENV_PRESETS: Record<EnvMode, EnvPreset> = {
     label: '本地开发 (local)',
     tag: 'LOCAL',
     h5BaseUrl: 'http://localhost:8888',
-    walletUrl: 'https://api.qqlink.buzz',
-    apiBaseUrl: 'https://chat.qqlink.buzz/chat',
+    walletUrl: 'https://api.vmorw.com',
+    apiBaseUrl: 'https://chat.vmorw.com/chat',
     nodeConfigUrl: 'https://qqlink.obs.ap-southeast-3.myhuaweicloud.com/configQQLinkTest.txt',
-    nodeConfigContent: 'qqlink.buzz,qqlink.buzz'
+    nodeConfigContent: 'vmorw.com,vmorw.com'
   }
 }
 
@@ -54,7 +54,7 @@ export interface AppConfig {
   envMode: EnvMode
   /** local 模式下实际使用的后端环境（账号与接口走它），默认 test */
   localBackend?: 'prod' | 'test'
-  /** H5 镜像基础域名（如 https://module.qqlink.live 或 https://module.qqlink.buzz 或 http://localhost:3000） */
+  /** H5 镜像基础域名（如 https://module.qqlink.live 或 https://module.vmorw.com 或 http://localhost:3000） */
   h5BaseUrl: string
   /** 默认/最后访问的完整 URL */
   webviewUrl: string

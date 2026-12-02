@@ -197,7 +197,7 @@ export const H5_MODULES: H5Module[] = [
  */
 export const BASE_URL_PRESETS = [
   { label: '正式环境 (module.qqlink.live)', value: 'https://module.qqlink.live' },
-  { label: '测试环境 (test 分支 SPA)', value: 'https://module.qqlink.buzz' },
+  { label: '测试环境 (test 分支 SPA)', value: 'https://module.vmorw.com' },
   { label: '本地 Vite 开发', value: 'http://localhost:8888' }
 ]
 
@@ -233,9 +233,9 @@ export const ENV_MODES: Record<EnvMode, EnvPresetItem> = {
     label: '测试环境 (test)',
     shortLabel: '测试',
     tag: 'TEST',
-    h5BaseUrl: 'https://module.qqlink.buzz',
-    walletUrl: 'https://api.qqlink.buzz',
-    apiBaseUrl: 'https://chat.qqlink.buzz/chat',
+    h5BaseUrl: 'https://module.vmorw.com',
+    walletUrl: 'https://api.vmorw.com',
+    apiBaseUrl: 'https://chat.vmorw.com/chat',
     desc: '全新 SPA 架构，全方面接口代理桥接 (Proxy / NodeConfig / Ws)'
   },
   local: {
@@ -245,8 +245,8 @@ export const ENV_MODES: Record<EnvMode, EnvPresetItem> = {
     tag: 'LOCAL',
     h5BaseUrl: 'http://localhost:8888',
     // 本地只跑 H5，接口仍指向测试环境，避免本地没有钱包/Chat 服务
-    walletUrl: 'https://api.qqlink.buzz',
-    apiBaseUrl: 'https://chat.qqlink.buzz/chat',
+    walletUrl: 'https://api.vmorw.com',
+    apiBaseUrl: 'https://chat.vmorw.com/chat',
     desc: '本地 Vite 起的 H5（localhost:8888），接口仍走测试环境'
   }
 }
@@ -319,7 +319,7 @@ export function isUrlForEnv(urlStr: string, mode: EnvMode): boolean {
     const isLocalHost = host === 'localhost' || host === '127.0.0.1'
     if (mode === 'local') return isLocalHost
     if (isLocalHost) return false
-    if (mode === 'test') return host.endsWith('qqlink.buzz')
+    if (mode === 'test') return host.endsWith('vmorw.com')
     // 正式环境只用新版 module.qqlink.live；.info 是旧 H5，不再视为当前环境
     return host === 'module.qqlink.live' || host.endsWith('.qqlink.live')
   } catch {

@@ -35,7 +35,7 @@ function LoginPage({ onLoginSuccess, initialEnvMode, notice }: LoginPageProps) {
   const [account, setAccount] = useState(() => {
     const curEnv = initialEnvMode || (localStorage.getItem('qqlink_env_mode') as EnvMode) || 'prod'
     const stored = localStorage.getItem(getAccountKey(curEnv)) || localStorage.getItem('qqlink_last_account')
-    return stored || (curEnv === 'test' ? 'test@qqlink.buzz' : 'lzyszds@qq.com')
+    return stored || (curEnv === 'test' ? 'test@vmorw.com' : 'lzyszds@qq.com')
   })
 
   const [rememberMe, setRememberMe] = useState(() => {
