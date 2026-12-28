@@ -63,14 +63,18 @@ export function derivePrivateWsUrl(publicUrl: string): string {
   return publicUrl.replace(/\/public\/?$/, '/private')
 }
 
-/** 公共频道订阅命令 */
+/** 公共频道订阅命令（保留 extHours，对齐 Android ModuleWebUsStockPublicStreamBridge） */
 export function buildPublicSubscribeCmd(
   op: 'subscribe' | 'unsubscribe',
   items: WsSubItem[]
 ): string {
   return JSON.stringify({
     op,
-    args: items.map((it) => ({ instType: it.instType, channel: it.channel, instId: it.instId }))
+    args: items.map((it) => {
+      const sub: WsSubItem = { instType: it.instType, channel: it.channel, instId: it.instId }
+      if (typeof it.extHours === 'boolean') sub.extHours = it.extHours
+      return sub
+    })
   })
 }
 
@@ -118,6 +122,7 @@ export class WsClient {
   private pendingSends: string[] = []
   private loggedIn: boolean
   private url = ''
+  private manualClose = false
 
   constructor(
     kind: WsKind,
@@ -139,10 +144,15 @@ export class WsClient {
 
   connect(url: string, options: ClientOptions, subs?: WsSubItem[]): void {
     this.url = url
+    this.manualClose = false
     this.loggedIn = this.kind === 'public'
     if (subs?.length) this.pendingSends.push(this.buildSubCmd('subscribe', subs))
 
-    if (this.ws) this.ws.terminate()
+    if (this.ws) {
+      const old = this.ws
+      old.removeAllListeners()
+      old.terminate()
+    }
 
     this.ws = new WebSocket(url, options)
 
@@ -170,6 +180,7 @@ export class WsClient {
 
     this.ws.on('close', () => {
       this.loggedIn = this.kind === 'public'
+      this.ws = null
       this.stopHeartbeat()
       this.onStatus(this.kind, 'closed', { url })
     })
@@ -201,14 +212,25 @@ export class WsClient {
   }
 
   close(): void {
+    this.manualClose = true
     this.stopHeartbeat()
     this.pendingSends = []
     this.loggedIn = this.kind === 'public'
     if (this.ws) {
-      this.ws.terminate()
+      const old = this.ws
       this.ws = null
+      old.removeAllListeners()
+      old.terminate()
     }
     this.onStatus(this.kind, 'closed', { url: this.url })
+  }
+
+  get wasManualClose(): boolean {
+    return this.manualClose
+  }
+
+  get closed(): boolean {
+    return this.ws === null || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING
   }
 
   private buildSubCmd(op: 'subscribe' | 'unsubscribe', items: WsSubItem[]): string {
@@ -224,6 +246,14 @@ export class WsClient {
         if (evt.code === '0') {
           this.loggedIn = true
           this.onStatus(this.kind, 'login', { url: this.url })
+          // 对齐 Android ModuleWebUsStockPrivateStreamBridge.subscribeDefaults()
+          // 登录成功后自动订阅 positions / orders / account，确保 H5 持仓/委托/账户能收到推送
+          const defaultSubs: WsSubItem[] = [
+            { instType: 'US-STOCKS', channel: 'positions', instId: 'default', extHours: false },
+            { instType: 'US-STOCKS', channel: 'orders', instId: 'default', extHours: false },
+            { instType: 'US-STOCKS', channel: 'account', instId: 'default', extHours: false }
+          ]
+          this.ws?.send(buildPrivateSubscribeCmd('subscribe', defaultSubs))
           this.startHeartbeat()
           this.flushPending()
         } else {
@@ -317,8 +347,9 @@ export class UsStockWsManager {
     if (op === 'subscribe' || op === 'unsubscribe' || !op) {
       const client = this.ensureClient(kind)
       const subs = this.subsOf(kind)
-      if (op === 'subscribe') args.forEach((a) => subs.set(`${a.channel}:${a.instId}`, a))
-      if (op === 'unsubscribe') args.forEach((a) => subs.delete(`${a.channel}:${a.instId}`))
+      const subKey = (a: WsSubItem) => `${a.channel}:${a.instId}:${typeof a.extHours === 'boolean' ? a.extHours : ''}`
+      if (op === 'subscribe') args.forEach((a) => subs.set(subKey(a), a))
+      if (op === 'unsubscribe') args.forEach((a) => subs.delete(subKey(a)))
       const desiredOp = op === 'unsubscribe' ? 'unsubscribe' : 'subscribe'
 
       if (!client) {
@@ -378,7 +409,11 @@ export class UsStockWsManager {
 
   private ensureClient(kind: WsKind): WsClient | null {
     const existing = this.clientOf(kind)
-    if (existing) return existing
+    // 如果旧连接已关闭（如代理瞬断），丢弃死实例重新建连，避免卡死
+    if (existing && !existing.closed) return existing
+    if (existing && existing.closed) {
+      this.clientOf(kind, true)
+    }
 
     if (kind === 'public') {
       const url = this.getPublicUrl()

@@ -128,7 +128,7 @@ export const webviewBridgeSdk = `(function () {
       };
       message.action = handlerName;
       if (payload) {
-        if (payload.data) {
+        if (payload.data !== undefined) {
           message.data = payload.data;
         }
 
@@ -306,3 +306,170 @@ export const webviewPolyfills = `(function () {
     });
   }
 })();`
+
+/**
+ * 直接在 preload 阶段挂载 WebViewJSBridge（不依赖 eval / new Function），
+ * 即使页面存在严格 CSP (script-src 'self' 'unsafe-inline') 也能在 H5 任何脚本执行前就位。
+ */
+export function installWebviewBridge(): void {
+  const w = window as any
+  if (w.WebViewJSBridge && typeof w.WebViewJSBridge.onMessageReceived === 'function') {
+    return
+  }
+
+  const _handlers: Record<string, (data: unknown, success: (d: unknown) => void, fail: (e: unknown) => void) => unknown> = {}
+  const _callbacks: Record<number, { success?: (d: unknown) => void; fail?: (e: unknown) => void }> = {}
+  const _promises: Record<number, { resolve: (d: unknown) => void; reject: (e: unknown) => void }> = {}
+  let _id = 0
+  let _debug = false
+  let _channel = ['flutter']
+
+  const _log = (...args: unknown[]) => {
+    if (_debug) console.log(...args)
+  }
+
+  const _postMessage = (jsonData: unknown) => {
+    _log('[WebViewJSBridge postMessage]: ', jsonData)
+    const encodeString = encodeURIComponent(JSON.stringify(jsonData))
+    if (_channel.includes('iframe') && self !== top) {
+      window.parent.postMessage(encodeString, '*')
+    }
+    if (_channel.includes('flutter') && w.FlutterWebView?.postMessage) {
+      w.FlutterWebView.postMessage(encodeString)
+    }
+    if (_channel.includes('reactnative') && w.ReactNativeWebView?.postMessage) {
+      w.ReactNativeWebView.postMessage(encodeString)
+    }
+  }
+
+  const _receiverCallResponse = (message: any) => {
+    const { id, data, resolved, rejected } = message
+    if (_callbacks[id]) {
+      if (resolved) _callbacks[id].success?.(data)
+      if (rejected) _callbacks[id].fail?.(data)
+      delete _callbacks[id]
+    }
+    if (_promises[id]) {
+      if (resolved) _promises[id].resolve(data)
+      if (rejected) _promises[id].reject(data)
+      delete _promises[id]
+    }
+  }
+
+  const _senderCall = (message: any) => {
+    const respond = (resolved: boolean, payload: unknown) => {
+      _postMessage({
+        action: message.action,
+        data: payload,
+        id: message.id,
+        type: 'response',
+        resolved,
+        rejected: !resolved
+      })
+    }
+    const handler = _handlers[message.action]
+    if (!handler) {
+      respond(false, `handler name -> ${message.action} can't find!!!`)
+      return
+    }
+    try {
+      const result = handler(
+        message.data,
+        (data) => respond(true, data),
+        (err) => respond(false, err)
+      )
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        ;(result as Promise<unknown>).then(
+          (data) => respond(true, data),
+          (err) => respond(false, String(err))
+        )
+      }
+    } catch (err) {
+      respond(false, String(err))
+    }
+  }
+
+  const _callHandler = (handlerName: string, payload?: any) => {
+    if (!handlerName) throw new Error('WebViewJSBridge: handler name can not be null!!!')
+    const message: any = {
+      id: _id++,
+      type: 'request',
+      action: handlerName,
+      resolved: false,
+      rejected: false
+    }
+    if (payload) {
+      if (payload.data !== undefined) message.data = payload.data
+      if (payload.success || payload.fail) {
+        _callbacks[message.id] = { success: payload.success, fail: payload.fail }
+      }
+    }
+    _postMessage(message)
+    if (!_callbacks[message.id]) {
+      return new Promise((resolve, reject) => {
+        _promises[message.id] = { resolve, reject }
+      })
+    }
+    return undefined
+  }
+
+  const _init = (config?: { debug?: boolean; channel?: string[] }) => {
+    if (config?.debug) _debug = Boolean(config.debug)
+    if (Array.isArray(config?.channel)) _channel = config.channel
+    _handlers['#evalJavaScript#'] = (data, success, fail) => {
+      try {
+        // eslint-disable-next-line no-new-func
+        success(Function('"use strict";return (' + String(data) + ')')())
+      } catch (error) {
+        _log(error)
+        fail(String(error))
+      }
+    }
+    _callHandler('#jsbridgeReady#', {
+      data: true,
+      success: (d: unknown) => _log('[#jsbridgeReady#] success response:', d),
+      fail: (e: unknown) => _log('[#jsbridgeReady#] fail response:', e)
+    })
+  }
+
+  const bridge = {
+    init: _init,
+    registerHandler: (name: string, handler: any) => {
+      _handlers[name] = handler
+    },
+    unregisterHandler: (name: string) => {
+      delete _handlers[name]
+    },
+    callHandler: _callHandler,
+    onMessageReceived: (messageString: string) => {
+      setTimeout(() => {
+        try {
+          const message = JSON.parse(decodeURIComponent(messageString))
+          _log('[WebViewJSBridge receiveMessage]: ', message)
+          if (message.type === 'request') _senderCall(message)
+          if (message.type === 'response') _receiverCallResponse(message)
+        } catch (err) {
+          _log('[WebViewJSBridge parse error]: ', err)
+        }
+      }, 0)
+    }
+  }
+
+  w.WebViewJSBridge = bridge
+
+  setTimeout(() => {
+    try {
+      const readyEvent = document.createEvent('Event') as any
+      readyEvent.initEvent('WebViewJSBridgeReady', true, false)
+      readyEvent.bridge = bridge
+      const jobs = Array.isArray(w.WVJBCallbacks) ? w.WVJBCallbacks : []
+      delete w.WVJBCallbacks
+      for (const job of jobs) {
+        try {
+          job(bridge)
+        } catch {}
+      }
+      document.dispatchEvent(readyEvent)
+    } catch {}
+  }, 0)
+}

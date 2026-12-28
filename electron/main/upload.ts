@@ -6,6 +6,7 @@ import { app } from 'electron'
 import axios from 'axios'
 import { v4 as uuidv4 } from 'uuid'
 import { getMachineId } from './api'
+import { getClientVersion } from './config'
 import { getProxyAgent } from './proxy'
 
 const directRequest = axios.create({
@@ -26,25 +27,29 @@ function mimeOf(fileName: string): string {
   }
 }
 
-/** 与 qqlink_im_pc/electron/network/chatRequest.ts 保持一致 */
+/** 与其他主进程请求保持一致：使用 getClientVersion() 与唯一 operationID */
 function buildChatHeaders(token: string, userID?: string): Record<string, string> {
   const deviceId = getMachineId()
-  const version = process.platform === 'darwin' ? 'Mac' : `windows-${app.getVersion()}`
-  return {
-    operationID: userID || uuidv4(),
-    Version: version,
-    'Terminal-Version': app.getVersion(),
+  const { version, fullVersion } = getClientVersion()
+  const headers: Record<string, string> = {
+    operationID: uuidv4(),
+    Version: fullVersion,
+    'Terminal-Version': version,
     AppType: 'QQLink',
     DeviceId: deviceId,
     deviceid: deviceId,
     'User-Agent':
       `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ` +
-      `(KHTML, like Gecko) ${app.getName() || 'QQLink'}/${app.getVersion()} ` +
+      `(KHTML, like Gecko) ${app.getName() || 'QQLink'}/${version} ` +
       `Chrome/140.0.0.0 Electron/${process.versions.electron} Safari/537.36`,
     'Accept-Language': 'zh-CN',
     Accept: 'application/json, text/plain, */*',
     token
   }
+  if (userID) {
+    headers.userId = userID
+  }
+  return headers
 }
 
 function extractError(data: unknown): string {
@@ -76,8 +81,7 @@ export interface UploadImageFileInput {
  * 在此之前，上传直接返回这张固定图片，保证 H5 正常走完上传流程。
  * 后端配好后，把这个常量改成空字符串 ''，即可自动恢复真实上传。
  */
-const MOCK_UPLOAD_URL: string =
-  'https://test.fuhaoaitech.com/Images/other/Temp_1_20261117032215536.jpg'
+const MOCK_UPLOAD_URL: string = ''
 
 /** 通过 Chat 接口一次性上传，表单字段固定为 files。 */
 export async function uploadImageFile({

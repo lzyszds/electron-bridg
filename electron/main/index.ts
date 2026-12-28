@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell, dialog, webContents, globalShortcut, session } from 'electron'
+import { app, BrowserWindow, ipcMain, shell, dialog, webContents, session } from 'electron'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import Store from 'electron-store'
@@ -17,9 +17,27 @@ import {
   type UploadFilePayload
 } from '../shared/bridge'
 import { uploadImageFile } from './upload'
-import { loadConfig, saveConfig, ENV_PRESETS, type AppConfig } from './config'
+import { loadConfig, saveConfig, ENV_PRESETS, getClientVersion, type AppConfig, type EnvMode } from './config'
+import {
+  fetchEcoAppList,
+  fetchEcoAuthCode,
+  fetchEcoPayAmount,
+  confirmEcoPay,
+  cancelEcoPay,
+  fetchEcoPayChainCoins,
+  fetchEcoUserInfo
+} from './ecoApi'
+import { openTurnstileDialog } from './turnstile'
+import {
+  formatApiError,
+  getWalletCaptchaAction,
+  parseCaptchaRequirement,
+  type CaptchaRequirement
+} from '../shared/verify'
 import {
   saveToken,
+  saveKbitAppSecret,
+  getKbitAppSecret,
   getToken,
   getUserID,
   isTokenValid,
@@ -27,6 +45,14 @@ import {
   getAuthInfo,
   getAuthTokens
 } from './auth'
+import {
+  UsStockWsManager,
+  derivePrivateWsUrl,
+  resolveWsKind,
+  type UsStockPublicPayload
+} from './usStockWs'
+import { WS_CHANNELS, type WsIncomingPayload, type WsKind } from '../shared/ws'
+import { getProxyAgent } from './proxy'
 import { login as loginApi, getMachineId, type LoginParams, type LoginResult } from './api'
 import {
   sendEmailCode,
@@ -44,6 +70,92 @@ import {
   getXueqiuTokenPayload,
   patchXueqiuHeaders
 } from './xueqiuToken'
+
+function resolveUsStockPublicWsUrl(): string {
+  const cfg = loadConfig()
+  const rawEnvMode = cfg.envMode || 'prod'
+  const envMode = rawEnvMode === 'local' ? (cfg.localBackend || 'test') : rawEnvMode
+  const defaultUrl =
+    envMode === 'test'
+      ? 'wss://wstest.keepbit.xyz/v2/ws/public'
+      : 'wss://wss.keepbit.xyz/v2/ws/public'
+  const configured = (cfg.usStockWsUrl || '').trim()
+  // 旧默认地址 wss://ws.keepbit.com/v2/ws/public 已失效，自动迁移到手机端真实域名
+  if (!configured || /:\/\/ws\.keepbit\.com\b/i.test(configured)) {
+    return defaultUrl
+  }
+  return configured
+}
+
+// 美股行情 WS 管理器（公共行情 + 私有订单/持仓/账户）
+const usStockWsManager = new UsStockWsManager(
+  () => resolveUsStockPublicWsUrl(),
+  () => {
+    const cfg = loadConfig()
+    const rawEnvMode = cfg.envMode || 'prod'
+    const envMode = rawEnvMode === 'local' ? (cfg.localBackend || 'test') : rawEnvMode
+    const tokens = getAuthTokens(envMode)
+    const kbit = getKbitAppSecret(envMode)
+    const url = derivePrivateWsUrl(resolveUsStockPublicWsUrl())
+    if (!tokens.kbitToken || !kbit.kbitAppSecret) {
+      return { url, credential: null }
+    }
+    return {
+      url,
+      credential: {
+        apiKey: kbit.kbitAppKey || cfg.usStockWsApiKey || 'kbappSys',
+        secretKey: kbit.kbitAppSecret,
+        passphrase: tokens.kbitToken,
+        clientType: 'web'
+      }
+    }
+  },
+  () => {
+    const agent = getProxyAgent()
+    console.log(`[UsStockWs] 建连模式: ${agent ? 'proxy' : 'direct'}`)
+    // 不要给 HttpsProxyAgent 叠传 rejectUnauthorized: false（https-proxy-agent@9 + ws@8 下会导致 TLS 握手挂起/10s 断开）
+    return agent ? { agent, handshakeTimeout: 10000 } : { handshakeTimeout: 10000 }
+  },
+  (kind, data) => {
+    const payload = { kind, data, timestamp: Date.now() }
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) {
+        win.webContents.send(WS_CHANNELS.MESSAGE, payload)
+      }
+    })
+  },
+  (kind, status, detail) => {
+    const payload = { kind, status, detail, timestamp: Date.now() }
+    console.log(`[UsStockWs] ${kind} status -> ${status}`, detail ?? '')
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) {
+        win.webContents.send(WS_CHANNELS.STATUS, payload)
+      }
+    })
+  }
+)
+
+function registerUsStockWsIpc(): void {
+  ipcMain.handle(WS_CHANNELS.CLIENT_SEND, (_event, incoming: WsIncomingPayload) => {
+    try {
+      const rawText = incoming?.text || '{}'
+      let parsed: UsStockPublicPayload = {}
+      try {
+        const json = JSON.parse(rawText)
+        parsed = json && typeof json === 'object' ? (json as UsStockPublicPayload) : { raw: rawText }
+      } catch {
+        parsed = { raw: rawText }
+      }
+      const kind: WsKind = incoming?.kind || resolveWsKind(parsed)
+      return usStockWsManager.handle(kind, parsed)
+    } catch (err) {
+      console.error('[UsStockWs] 处理指令失败:', err)
+      return { success: false, msg: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle(WS_CHANNELS.GET_STATUS, () => usStockWsManager.getStatus())
+}
 
 // 全局持久化存储实例
 const store = new Store({
@@ -78,8 +190,6 @@ function createWindow(): void {
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show()
   })
-
-  setupDevToolsShortcuts(mainWindow.webContents)
 
   // 开发环境加载 dev server，生产环境加载打包产物
   if (process.env['ELECTRON_RENDERER_URL']) {
@@ -123,16 +233,85 @@ function registerStoreIpc(): void {
 }
 
 let activeWalletWs: WebSocket | null = null
+const touchEmulationListeners = new Set<number>()
 
 /**
  * registerStoreIpc 之外的桥接 IPC 处理器
  * 用于模拟 Flutter 端原生能力（JsBridgeProxy、JsBridgeNodeConfig、JsBridgeWalletWs）
  */
 function registerBridgeIpc(): void {
-  // 返回 webview preload 脚本的绝对路径
+  // 返回 webview preload 脚本的绝对路径（旧版内部桥）
   ipcMain.handle(BRIDGE_CHANNELS.GET_PRELOAD_PATH, () => {
     const cjs = join(__dirname, '../preload/bridge-preload.cjs')
     return existsSync(cjs) ? cjs : join(__dirname, '../preload/bridge-preload.mjs')
+  })
+
+  // 返回生态开放平台 WebView SDK preload 脚本的绝对路径（与旧版完全隔离）
+  ipcMain.handle(BRIDGE_CHANNELS.GET_ECO_PRELOAD_PATH, () => {
+    const cjs = join(__dirname, '../preload/eco-bridge-preload.cjs')
+    return existsSync(cjs) ? cjs : join(__dirname, '../preload/eco-bridge-preload.mjs')
+  })
+
+  // 生态开放平台：获取应用列表（GET /v1/app/list）
+  ipcMain.handle(BRIDGE_CHANNELS.ECO_LIST_APPS, async (_event, envMode?: EnvMode) => {
+    return fetchEcoAppList(envMode)
+  })
+
+  // 生态开放平台：换取一次性授权码（POST /v1/openApp/authCode）
+  ipcMain.handle(
+    BRIDGE_CHANNELS.ECO_GET_AUTH_CODE,
+    async (
+      _event,
+      payload: { appId?: number; entryUrl?: string; publicKey?: string; appKey?: string; authScene?: string },
+      envMode?: EnvMode
+    ) => {
+      return fetchEcoAuthCode(payload || {}, envMode)
+    }
+  )
+
+  // 生态开放平台：查询订单金额（POST /v1/openApp/payAmount）
+  ipcMain.handle(
+    BRIDGE_CHANNELS.ECO_PAY_AMOUNT,
+    async (_event, payload: { appKey?: string; orderNo: string }, envMode?: EnvMode) => {
+      return fetchEcoPayAmount(payload, envMode)
+    }
+  )
+
+  // 生态开放平台：确认支付（POST /v1/openApp/payConfirm）
+  ipcMain.handle(
+    BRIDGE_CHANNELS.ECO_PAY_CONFIRM,
+    async (
+      _event,
+      payload: {
+        orderNo: string
+        tradePassword: string
+        googleCode?: string
+        emailCode?: string
+        whatsappCode?: string
+        chainName?: string
+      },
+      envMode?: EnvMode
+    ) => {
+      return confirmEcoPay(payload, envMode)
+    }
+  )
+
+  // 生态开放平台：取消关单（POST /v1/openApp/payCancel）
+  ipcMain.handle(
+    BRIDGE_CHANNELS.ECO_PAY_CANCEL,
+    async (_event, payload: { orderNo: string }, envMode?: EnvMode) => {
+      return cancelEcoPay(payload, envMode)
+    }
+  )
+
+  // 生态开放平台：可用付款币种/链路（GET /v1/openApp/payChainCoins）
+  ipcMain.handle(BRIDGE_CHANNELS.ECO_PAY_CHAIN_COINS, async (_event, envMode?: EnvMode) => {
+    return fetchEcoPayChainCoins(envMode)
+  })
+
+  // 生态开放平台：用户信息（GET /v1/user/getUserInfo）
+  ipcMain.handle(BRIDGE_CHANNELS.ECO_USER_INFO, async (_event, envMode?: EnvMode) => {
+    return fetchEcoUserInfo(envMode)
   })
 
   // 外部浏览器/系统默认应用打开链接（launchUrl handler）
@@ -151,7 +330,12 @@ function registerBridgeIpc(): void {
 
       // 1. 补齐相对路径与 BaseURL
       if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
-        const base = (rawUrl.startsWith('/chat/') || rawUrl.startsWith('chat/'))
+        const isRelativeIm =
+          rawUrl.startsWith('/im/') ||
+          rawUrl.startsWith('im/') ||
+          rawUrl.startsWith('/chat/') ||
+          rawUrl.startsWith('chat/')
+        const base = isRelativeIm
           ? appConfig.apiBaseUrl
           : appConfig.walletUrl
         const cleanBase = base.replace(/\/+$/, '')
@@ -194,11 +378,22 @@ function registerBridgeIpc(): void {
           return false
         }
       }
-      const isQqlinkHost = /(^|\.)qqlink\.(live|buzz|info|xin)$/i.test(hostname)
-      const isFirstParty = isQqlinkHost || isSameOrigin(appConfig.walletUrl) || isSameOrigin(appConfig.apiBaseUrl)
-      const isWallet = isFirstParty && (hostname.startsWith('api.') || isSameOrigin(appConfig.walletUrl))
-      const isChat = isFirstParty && (hostname.startsWith('chat.') || isSameOrigin(appConfig.apiBaseUrl))
+      // 一律注入身份，不再维护域名白名单：H5 换任何接口域名（vmorw / qqlinkgo 等）都能直接工作。
+      // 唯一例外是雪球行情：它不带设备头，被带上 QQLink 签名反而会被拒。
       const isXueqiu = isXueqiuHost(hostname)
+      const isFirstParty = !isXueqiu
+      // 优先按新版统一网关路径前缀区分（/im/* vs /wallet/*），兼容旧版 chat.* / apiBaseUrl 同源判断
+      const pathname = target.pathname.toLowerCase()
+      const isNewImPath = pathname === '/im' || pathname.startsWith('/im/')
+      const isNewWalletPath = pathname === '/wallet' || pathname.startsWith('/wallet/')
+      const isChat =
+        !isXueqiu &&
+        (isNewImPath ||
+          (!isNewWalletPath &&
+            (hostname.startsWith('chat.') ||
+              pathname.startsWith('/chat/') ||
+              isSameOrigin(appConfig.apiBaseUrl))))
+      const isWallet = !isXueqiu && !isChat
 
       // H5 对 oauth/token 发的是空 POST，雪球会 400。宿主按 Flutter/PC 的表单重放并回给 H5。
       if (isXueqiuTokenEndpoint(target)) {
@@ -247,12 +442,13 @@ function registerBridgeIpc(): void {
       }
 
       if (isFirstParty) {
+        const { version, fullVersion } = getClientVersion()
         if (!hasHeader('DeviceId')) headers['DeviceId'] = deviceId
         if (!hasHeader('Deviceld')) headers['Deviceld'] = deviceId
         if (!hasHeader('AppType')) headers['AppType'] = 'QQLink'
         if (!hasHeader('Accept-Language')) headers['Accept-Language'] = 'zh-CN'
-        if (!hasHeader('Version')) headers['Version'] = 'android-2.0.19'
-        if (!hasHeader('Terminal-Version')) headers['Terminal-Version'] = '2.0.19'
+        if (!hasHeader('Version')) headers['Version'] = fullVersion
+        if (!hasHeader('Terminal-Version')) headers['Terminal-Version'] = version
         if (userId && !hasHeader('userId') && !hasHeader('userID')) {
           headers['userId'] = userId
         }
@@ -264,9 +460,17 @@ function registerBridgeIpc(): void {
 
       // 3. 针对 Wallet 接口：注入 Token、签名及 RSA+AES 加密
       if (isWallet) {
-        if (!hasHeader('Authorization') && (tokens.token || tokens.walletToken)) {
-          headers['Authorization'] = `Bearer ${tokens.walletToken || tokens.token}`
+        const walletToken = tokens.walletToken || tokens.token
+        // 无 token 时不加 Authorization 头（空 Bearer 会让服务端直接返回 token解析失败），
+        // 但一定要打日志，H5 选错环境/未登录时一眼能看出来
+        if (!hasHeader('Authorization') && walletToken) {
+          headers['Authorization'] = `Bearer ${walletToken}`
         }
+        console.log(
+          `[Proxy Bridge] Wallet 鉴权 ${method.toUpperCase()} ${target.host}${target.pathname} Authorization=${
+            walletToken ? `${walletToken.slice(0, 16)}...` : '(未注入，当前环境未登录?)'
+          } hasWalletToken=${Boolean(tokens.walletToken)} hasSecret=${Boolean(tokens.secretKey)}`
+        )
         // 对齐 Flutter WalletDio：Kbit-Token 带 Bearer 前缀
         if (!hasHeader('Kbit-Token') && tokens.kbitToken) {
           headers['Kbit-Token'] = `Bearer ${tokens.kbitToken}`
@@ -480,7 +684,9 @@ function registerBridgeIpc(): void {
   // walletWs handler：WebSocket 代理（还原 Flutter JsBridgeWalletWs）
   ipcMain.handle(BRIDGE_CHANNELS.WALLET_WS, (event, data: unknown) => {
     const cfg = loadConfig()
-    const tokens = getAuthTokens()
+    const rawEnvMode = cfg.envMode || 'prod'
+    const envMode = rawEnvMode === 'local' ? (cfg.localBackend || 'test') : rawEnvMode
+    const tokens = getAuthTokens(envMode)
     const payload = (data && typeof data === 'object' && 'data' in (data as any))
       ? (data as any).data
       : data
@@ -657,49 +863,111 @@ function registerAuthIpc(): void {
             chatToken: chatToken,
             imToken: (result.data.imToken || result.data.token) as string
           }, targetEnv)
+          saveKbitAppSecret(
+            {
+              kbitAppKey: String(result.data.kbitAppKey ?? result.data.appKey ?? ''),
+              kbitAppSecret: String(result.data.kbitAppSecret ?? result.data.appSecret ?? '')
+            },
+            targetEnv
+          )
           console.log(`[Auth IPC] 登录成功，Token 已保存到 [${targetEnv}], userID:`, result.data.userID)
           return { success: true, data: { ...result.data, token: chatToken } }
         }
         console.warn('[Auth IPC] 登录失败/需验证, errCode:', result.errCode, 'errMsg:', result.errMsg, 'errDlt:', result.errDlt)
-        const detailedMsg = result.errDlt
-          ? (result.errMsg && result.errMsg !== result.errDlt ? `${result.errDlt} (${result.errMsg})` : result.errDlt)
-          : (result.errMsg || (result.errCode !== undefined ? `登录失败 (错误码: ${result.errCode})` : '登录失败'))
+        const detailedMsg = formatApiError(result.errMsg, result.errDlt, result.errCode)
         return {
           success: false,
           errMsg: detailedMsg,
           errCode: result.errCode,
-          errDlt: result.errDlt
+          errDlt: result.errDlt,
+          verify: result.verify,
+          captcha: result.captcha
         }
       } catch (error: any) {
         console.error('[Auth IPC] 登录异常捕获:', error)
         const respData = error?.response?.data
         const errDlt = respData?.errDlt || respData?.ErrDlt || ''
         const baseMsg = respData?.ErrMsg || respData?.errMsg || respData?.message || error?.message || '登录请求失败'
-        const errMsg = errDlt ? `${errDlt} (${baseMsg})` : baseMsg
+        const errMsg = formatApiError(baseMsg, errDlt)
         const errCode = respData?.ErrCode ?? respData?.errCode ?? -1
+        const captcha = parseCaptchaRequirement({
+          errCode,
+          errMsg: baseMsg,
+          errDlt,
+          data: (respData?.data ?? respData?.ResData) as Record<string, unknown> | undefined,
+          defaultAction: 'login'
+        }) ?? undefined
         return {
           success: false,
           errMsg,
           errCode,
-          errDlt
+          errDlt,
+          captcha
         }
       }
     }
   )
 
   ipcMain.handle(
+    'auth:solveCaptcha',
+    async (event, req: CaptchaRequirement) => {
+      const parent = BrowserWindow.fromWebContents(event.sender) ?? mainWindow
+      return openTurnstileDialog(parent, req || { provider: 'turnstile', reason: 'required', action: 'login' })
+    }
+  )
+
+  ipcMain.handle(
     'auth:sendEmailCode',
-    async (_event, params: { email: string; codeType: number }) => {
+    async (
+      _event,
+      params: {
+        email: string
+        codeType: number
+        captchaProvider?: string
+        captchaToken?: string
+        captchaAction?: string
+      }
+    ) => {
+      const defaultAction = getWalletCaptchaAction(params.codeType)
       try {
         const result = await sendEmailCode(params)
         const errCode = getWalletErrCode(result)
         if (errCode !== null && errCode !== 0) {
-          return { success: false, errMsg: getWalletErrMsg(result) }
+          const obj = (result ?? {}) as Record<string, unknown>
+          const errMsg = getWalletErrMsg(result)
+          const errDlt = String(obj.errDlt ?? obj.ErrDlt ?? '')
+          const dataObj = (obj.ResData ?? obj.resData ?? obj.data) as Record<string, unknown> | undefined
+          const captcha =
+            parseCaptchaRequirement({
+              errCode,
+              errMsg,
+              errDlt,
+              data: dataObj && typeof dataObj === 'object' ? dataObj : undefined,
+              defaultAction
+            }) ?? undefined
+          return { success: false, errCode, errMsg, captcha }
         }
         return { success: true }
-      } catch (error: unknown) {
-        const errMsg = error instanceof Error ? error.message : '发送验证码失败'
-        return { success: false, errMsg }
+      } catch (error: any) {
+        const respData = error?.response?.data as Record<string, unknown> | undefined
+        const errCode = getWalletErrCode(respData) ?? undefined
+        const errMsg = respData
+          ? getWalletErrMsg(respData, error instanceof Error ? error.message : '发送验证码失败')
+          : error instanceof Error
+            ? error.message
+            : '发送验证码失败'
+        const errDlt = String(respData?.errDlt ?? respData?.ErrDlt ?? '')
+        const dataObj = (respData?.ResData ?? respData?.resData ?? respData?.data) as Record<string, unknown> | undefined
+        const captcha = respData
+          ? (parseCaptchaRequirement({
+              errCode,
+              errMsg,
+              errDlt,
+              data: dataObj && typeof dataObj === 'object' ? dataObj : undefined,
+              defaultAction
+            }) ?? undefined)
+          : undefined
+        return { success: false, errCode, errMsg, captcha }
       }
     }
   )
@@ -733,37 +1001,9 @@ function registerConfigIpc(): void {
 }
 
 /**
- * 为指定的 WebContents 绑定 DevTools 快捷键 (F12, Cmd+Opt+I / Ctrl+Shift+I)
- */
-function setupDevToolsShortcuts(contents: Electron.WebContents): void {
-  contents.on('before-input-event', (event, input) => {
-    if (input.type === 'keyDown') {
-      const isF12 = input.key === 'F12'
-      const isDevTools =
-        (input.control || input.meta) &&
-        (input.alt || input.shift) &&
-        input.key.toLowerCase() === 'i'
-      if (isF12 || isDevTools) {
-        event.preventDefault()
-        if (contents.isDevToolsOpened()) {
-          contents.closeDevTools()
-        } else {
-          contents.openDevTools({ mode: 'detach' })
-        }
-      }
-    }
-  })
-}
-
-/**
- * 注册 DevTools 相关的 IPC 处理与全局快捷键
+ * 注册 DevTools 相关的 IPC 处理（仅通过界面按钮触发，不注册任何全局/窗口快捷键，避免抢占系统或其它应用快捷键）
  */
 function registerDevTools(): void {
-  // 监听所有新创建的 WebContents (包含 BrowserWindow 及各类 <webview>)
-  app.on('web-contents-created', (_event, contents) => {
-    setupDevToolsShortcuts(contents)
-  })
-
   // IPC 切换主窗口 DevTools
   ipcMain.on('devtools:toggleMain', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -788,25 +1028,69 @@ function registerDevTools(): void {
     }
   })
 
-  // 全局快捷键注册 (F12, Cmd+Opt+I, Ctrl+Shift+I)
-  const toggleFocusedDevTools = () => {
-    const focused = webContents.getFocusedWebContents() || mainWindow?.webContents
-    if (focused && !focused.isDestroyed()) {
-      if (focused.isDevToolsOpened()) {
-        focused.closeDevTools()
-      } else {
-        focused.openDevTools({ mode: 'detach' })
+  // IPC 开启/关闭 Webview 鼠标转触摸模拟（CDP Emulation）
+  ipcMain.handle(
+    BRIDGE_CHANNELS.SET_TOUCH_EMULATION,
+    async (event, webContentsId: number, enabled: boolean) => {
+      const wc = webContents.fromId(webContentsId)
+      if (!wc || wc.isDestroyed()) {
+        return { enabled: false, error: 'WebView 未就绪' }
+      }
+
+      if (!touchEmulationListeners.has(webContentsId)) {
+        touchEmulationListeners.add(webContentsId)
+        wc.debugger.on('detach', (_e, reason) => {
+          touchEmulationListeners.delete(webContentsId)
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(BRIDGE_CHANNELS.TOUCH_EMULATION_STATE, {
+              webContentsId,
+              enabled: false,
+              reason
+            })
+          }
+        })
+        wc.once('destroyed', () => {
+          touchEmulationListeners.delete(webContentsId)
+        })
+      }
+
+      try {
+        if (enabled) {
+          if (!wc.debugger.isAttached()) {
+            wc.debugger.attach('1.3')
+          }
+          await wc.debugger.sendCommand('Emulation.setTouchEmulationEnabled', {
+            enabled: true,
+            maxTouchPoints: 5
+          })
+          await wc.debugger.sendCommand('Emulation.setEmitTouchEventsForMouse', {
+            enabled: true,
+            configuration: 'mobile'
+          })
+          return { enabled: true }
+        }
+
+        if (wc.debugger.isAttached()) {
+          try {
+            await wc.debugger.sendCommand('Emulation.setEmitTouchEventsForMouse', {
+              enabled: false
+            })
+            await wc.debugger.sendCommand('Emulation.setTouchEmulationEnabled', {
+              enabled: false
+            })
+          } catch {
+            // 忽略关闭前的命令异常，直接 detach
+          }
+          wc.debugger.detach()
+        }
+        return { enabled: false }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.warn('[TouchEmulation] CDP 切换失败:', msg)
+        return { enabled: wc.debugger.isAttached(), error: msg }
       }
     }
-  }
-
-  try {
-    globalShortcut.register('F12', toggleFocusedDevTools)
-    globalShortcut.register('CommandOrControl+Shift+I', toggleFocusedDevTools)
-    globalShortcut.register('CommandOrControl+Alt+I', toggleFocusedDevTools)
-  } catch (err) {
-    console.warn('[DevTools] 注册全局快捷键异常:', err)
-  }
+  )
 }
 
 /**
@@ -816,7 +1100,8 @@ function setupNetworkSecurity(): void {
   // 拦截网络请求重定向：适配正式环境与测试环境节点探测与 CSP 白名单
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     const cfg = loadConfig()
-    const isTest = cfg.envMode === 'test'
+    const effectiveEnv = cfg.envMode === 'local' ? (cfg.localBackend || 'test') : cfg.envMode
+    const isTest = effectiveEnv === 'test'
 
     // 不要把 OBS txt 重定向到 data: URL，Chromium 会报 ERR_UNSAFE_REDIRECT，
     // H5 节点探测直接 Failed to fetch。节点内容已由 getNodeConfig 桥返回。
@@ -845,11 +1130,12 @@ function setupNetworkSecurity(): void {
     const responseHeaders = details.responseHeaders
     if (!responseHeaders) return callback({})
 
-    // 移除阻断请求的 CSP 头
-    delete responseHeaders['content-security-policy']
-    delete responseHeaders['Content-Security-Policy']
-    delete responseHeaders['content-security-policy-report-only']
-    delete responseHeaders['Content-Security-Policy-Report-Only']
+    // 大小写无关移除所有阻断请求的 CSP 头
+    for (const key of Object.keys(responseHeaders)) {
+      if (key.toLowerCase().startsWith('content-security-policy')) {
+        delete responseHeaders[key]
+      }
+    }
 
     // 允许跨域访问（还原移动端原生 Webview 无 CORS 限制的环境）
     responseHeaders['access-control-allow-origin'] = ['*']
@@ -871,6 +1157,7 @@ app.whenReady().then(() => {
   setupNetworkSecurity()
   registerStoreIpc()
   registerBridgeIpc()
+  registerUsStockWsIpc()
   registerAuthIpc()
   registerConfigIpc()
   registerDevTools()
@@ -883,8 +1170,8 @@ app.whenReady().then(() => {
   })
 })
 
-app.on('will-quit', () => {
-  globalShortcut.unregisterAll()
+app.on('before-quit', () => {
+  usStockWsManager.closeAll()
 })
 
 app.on('window-all-closed', () => {

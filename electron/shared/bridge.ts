@@ -6,6 +6,21 @@ import type { WsMessageEvent, WsStatusEvent } from './ws'
 /** 桥接相关 IPC 通道 */
 export const BRIDGE_CHANNELS = {
   GET_PRELOAD_PATH: 'bridge:get-preload-path',
+  GET_ECO_PRELOAD_PATH: 'bridge:get-eco-preload-path',
+  /** 生态开放平台：获取应用列表 GET /v1/app/list */
+  ECO_LIST_APPS: 'bridge:eco-list-apps',
+  /** 生态开放平台：换取一次性授权码 POST /v1/openApp/authCode */
+  ECO_GET_AUTH_CODE: 'bridge:eco-get-auth-code',
+  /** 生态开放平台：查询订单金额 POST /v1/openApp/payAmount */
+  ECO_PAY_AMOUNT: 'bridge:eco-pay-amount',
+  /** 生态开放平台：确认支付 POST /v1/openApp/payConfirm */
+  ECO_PAY_CONFIRM: 'bridge:eco-pay-confirm',
+  /** 生态开放平台：取消关单 POST /v1/openApp/payCancel */
+  ECO_PAY_CANCEL: 'bridge:eco-pay-cancel',
+  /** 生态开放平台：可用付款币种/链路 GET /v1/openApp/payChainCoins */
+  ECO_PAY_CHAIN_COINS: 'bridge:eco-pay-chain-coins',
+  /** 生态开放平台：用户信息 GET /v1/user/getUserInfo */
+  ECO_USER_INFO: 'bridge:eco-user-info',
   OPEN_EXTERNAL: 'bridge:open-external',
   HTTP_REQUEST: 'bridge:http-request',
   SELECT_FILE: 'bridge:select-file',
@@ -16,7 +31,10 @@ export const BRIDGE_CHANNELS = {
   /** H5 登录后没有钱包 token：刷新钱包会话并返回给 H5 内存态凭据 */
   WALLET_SESSION_REFRESH: 'bridge:wallet-session-refresh',
   WALLET_WS: 'bridge:wallet-ws',
-  WALLET_WS_MESSAGE: 'bridge:wallet-ws-message'
+  WALLET_WS_MESSAGE: 'bridge:wallet-ws-message',
+  /** 通过 CDP 开启/关闭 webview 鼠标转触摸模拟 */
+  SET_TOUCH_EMULATION: 'bridge:set-touch-emulation',
+  TOUCH_EMULATION_STATE: 'bridge:touch-emulation-state'
 } as const
 
 /** proxy handler 的请求载荷 */
@@ -67,9 +85,83 @@ export interface HttpResponseResult {
   }
 }
 
+export interface EcoAppItemDTO {
+  id: number
+  name: string
+  entryUrl: string
+  icon: string
+  subtitle: string
+  categoryName: string
+  publicKey: string
+  appKey: string
+  internalApp: number
+}
+
+export interface EcoListAppsResult {
+  success: boolean
+  apps: EcoAppItemDTO[]
+  errMsg?: string
+}
+
+export interface EcoAuthCodePayload {
+  appId?: number
+  entryUrl?: string
+  publicKey?: string
+  appKey?: string
+  authScene?: string
+}
+
+export interface EcoAuthCodeResult {
+  success: boolean
+  code?: string
+  errCode?: string
+  errMsg?: string
+}
+
+export interface EcoPayAmountResult {
+  success: boolean
+  orderNo?: string
+  amount?: string | number
+  symbol?: string
+  raw?: Record<string, unknown> | null
+  errMsg?: string
+}
+
+export interface EcoPayConfirmPayload {
+  orderNo: string
+  tradePassword: string
+  googleCode?: string
+  emailCode?: string
+  whatsappCode?: string
+  chainName?: string
+}
+
+export interface EcoPayConfirmResult {
+  success: boolean
+  data?: Record<string, unknown> | null
+  errMsg?: string
+}
+
 /** 通过 contextBridge 暴露给主窗口渲染进程的桥接 API */
 export interface BridgeApi {
   getPreloadPath: () => Promise<string>
+  getEcoPreloadPath: () => Promise<string>
+  listEcoApps?: (envMode?: string) => Promise<EcoListAppsResult>
+  getEcoAuthCode?: (payload: EcoAuthCodePayload, envMode?: string) => Promise<EcoAuthCodeResult>
+  fetchEcoPayAmount?: (
+    payload: { appKey?: string; orderNo: string },
+    envMode?: string
+  ) => Promise<EcoPayAmountResult>
+  confirmEcoPay?: (payload: EcoPayConfirmPayload, envMode?: string) => Promise<EcoPayConfirmResult>
+  cancelEcoPay?: (payload: { orderNo: string }, envMode?: string) => Promise<{ success: boolean; errMsg?: string }>
+  fetchEcoPayChainCoins?: (envMode?: string) => Promise<{ success: boolean; coins?: unknown[]; raw?: unknown; errMsg?: string }>
+  fetchEcoUserInfo?: (envMode?: string) => Promise<{
+    success: boolean
+    nickName?: string
+    avatarUrl?: string
+    raw?: Record<string, unknown> | null
+    errMsg?: string
+  }>
   openExternal: (url: string) => Promise<void>
   httpRequest: (payload: HttpRequestPayload) => Promise<HttpResponseResult>
   selectFile: (allowList?: string[]) => Promise<string | null>
@@ -80,12 +172,21 @@ export interface BridgeApi {
   refreshWalletSession?: () => Promise<{ token: string; secretKey: string }>
   walletWs: (data: unknown) => Promise<unknown>
   onWalletWsMessage?: (callback: (msg: unknown) => void) => () => void
-  /** 美股行情 WS 推送（H5 的 usStockPublic 订阅结果 + 行情） */
+  /** 美股行情 WS（H5 的 usStockPublic / startWs 订阅 + 推送） */
+  sendUsStockWs?: (payload: { kind?: 'public' | 'private'; text: string }) => Promise<unknown>
   onUsStockWsMessage?: (callback: (event: WsMessageEvent) => void) => () => void
   onUsStockWsStatus?: (callback: (event: WsStatusEvent) => void) => () => void
   getUsStockWsStatus?: () => Promise<unknown>
   toggleDevTools?: () => void
   toggleWebviewDevTools?: () => void
+  /** 通过 CDP 开启/关闭 webview 鼠标转触摸模拟 */
+  setTouchEmulation?: (
+    webContentsId: number,
+    enabled: boolean
+  ) => Promise<{ enabled: boolean; error?: string }>
+  onTouchEmulationState?: (
+    callback: (payload: { webContentsId: number; enabled: boolean; reason?: string }) => void
+  ) => () => void
 }
 
 declare global {

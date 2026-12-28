@@ -4,12 +4,14 @@ import { v4 as uuidv4 } from 'uuid'
 import pkg from 'node-machine-id'
 const { machineIdSync } = pkg
 import { app } from 'electron'
-import { loadConfig, ENV_PRESETS, type EnvMode } from './config'
+import { loadConfig, getClientVersion, ENV_PRESETS, type EnvMode } from './config'
 import { getProxyAgent } from './proxy'
 import {
   DEFAULT_VERIFY_TYPES,
   ERR_NEED_SECURITY_VERIFY,
+  parseCaptchaRequirement,
   parseVerifyRequirement,
+  type CaptchaRequirement,
   type VerifyRequirement
 } from '../shared/verify'
 
@@ -72,16 +74,19 @@ const requestSkipToken: AxiosInstance = axios.create({
 
 requestSkipToken.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const appConfig = loadConfig()
+  const { version, fullVersion } = getClientVersion(appConfig)
   if (!config.baseURL) {
     config.baseURL = appConfig.apiBaseUrl || appConfig.walletUrl
   }
   config.headers = config.headers ?? {}
   config.headers['operationID'] = uuidv4()
-  config.headers['Version'] = 'android-2.0.19'
-  config.headers['Terminal-Version'] = '2.0.19'
+  config.headers['Version'] = fullVersion
+  config.headers['Terminal-Version'] = version
   config.headers['AppType'] = 'QQLink'
   config.headers['DeviceId'] = getMachineId()
   config.headers['Accept-Language'] = 'zh-CN'
+  // qlyngo 网关按移动端客户端特征放行登录接口；Node 默认 User-Agent 会直接得到 HTML 403。
+  config.headers['User-Agent'] = 'okhttp/4.12.0'
   const agent = getProxyAgent()
   if (agent) {
     config.httpsAgent = agent
@@ -120,6 +125,9 @@ export interface LoginParams {
   emailCode?: string
   googleCode?: string
   envMode?: EnvMode
+  captchaProvider?: string
+  captchaToken?: string
+  captchaAction?: string
 }
 
 export interface LoginResult {
@@ -139,6 +147,8 @@ export interface LoginResult {
   }
   /** errCode 为 20016 时，服务端要求的安全验证；解析失败时按邮箱验证兜底 */
   verify?: VerifyRequirement
+  /** 服务端要求 Cloudflare Turnstile 人机验证时返回 */
+  captcha?: CaptchaRequirement
 }
 
 /**
@@ -200,15 +210,23 @@ export async function login(params: LoginParams): Promise<LoginResult> {
   const cfg = loadConfig()
   const targetEnv = params.envMode || cfg.envMode || 'prod'
   const preset = ENV_PRESETS[targetEnv] || ENV_PRESETS.prod
-  const targetBaseUrl = preset.apiBaseUrl || preset.walletUrl
+  const envCached = cfg.envDomains?.[targetEnv]
+  const targetBaseUrl =
+    (targetEnv === cfg.envMode ? cfg.apiBaseUrl : '') ||
+    envCached?.apiBaseUrl ||
+    preset.apiBaseUrl ||
+    (targetEnv === cfg.envMode ? cfg.walletUrl : '') ||
+    envCached?.walletUrl ||
+    preset.walletUrl
 
+  const { fullVersion } = getClientVersion(cfg)
   const body: Record<string, unknown> = {
     email: params.email ?? '',
     account: params.email ?? '',
     password: await buildLoginPassword(params.password, targetBaseUrl),
     platform: 2,
     areaCode: '+86',
-    version: 'android-2.0.19',
+    version: fullVersion,
     deviceID: getMachineId(),
     deviceType: 'phone'
   }
@@ -219,6 +237,11 @@ export async function login(params: LoginParams): Promise<LoginResult> {
   // 前端拿不到验证要求，验证码弹窗自然永远弹不出来。
   if (params.emailCode) body.emailCode = params.emailCode
   if (params.googleCode) body.googleCode = params.googleCode
+  if (params.captchaToken) {
+    body.captchaProvider = params.captchaProvider || 'turnstile'
+    body.captchaToken = params.captchaToken
+    if (params.captchaAction) body.captchaAction = params.captchaAction
+  }
 
   let response: any
   try {
@@ -238,7 +261,24 @@ export async function login(params: LoginParams): Promise<LoginResult> {
     ?? (raw.data || raw.ResData ? 0 : -1)
   const errMsg = raw.errMsg ?? raw.ErrMsg ?? raw.msg ?? raw.message ?? (errCode === 0 ? '' : '未知错误')
   const errDlt = raw.errDlt ?? raw.ErrDlt ?? ''
-  const data = raw.data ?? raw.ResData ?? {}
+  const rawData = (raw.data ?? raw.ResData ?? {}) as Record<string, unknown>
+
+  // 对齐原生 LoginCredentialNormalizer.kt：拍平嵌套的 data.kbit 凭证字段
+  const data = { ...rawData } as LoginResult['data']
+  const nestedKbit = rawData?.kbit as Record<string, unknown> | undefined
+  if (nestedKbit && typeof nestedKbit === 'object') {
+    if (!data.kbitToken && typeof nestedKbit.token === 'string') {
+      data.kbitToken = nestedKbit.token
+    }
+    if (!data.kbitAppKey && typeof nestedKbit.appKey === 'string') {
+      data.kbitAppKey = nestedKbit.appKey
+    }
+    if (!data.kbitAppSecret && typeof nestedKbit.appSecret === 'string') {
+      data.kbitAppSecret = nestedKbit.appSecret
+    }
+  }
+  if (!data.appKey && typeof data.kbitAppKey === 'string') data.appKey = data.kbitAppKey
+  if (!data.appSecret && typeof data.kbitAppSecret === 'string') data.appSecret = data.kbitAppSecret
 
   // 服务端要求二次安全验证时，把验证要求结构化透出给渲染进程
   let verify: VerifyRequirement | undefined
@@ -254,12 +294,25 @@ export async function login(params: LoginParams): Promise<LoginResult> {
     }
   }
 
+  // 服务端要求 Cloudflare Turnstile 人机验证时，结构化透出给渲染进程弹窗处理
+  const captcha =
+    errCode !== 0
+      ? parseCaptchaRequirement({
+          errCode: raw.errCode ?? raw.ErrCode ?? raw.code ?? raw.Code,
+          errMsg,
+          errDlt,
+          data: data && typeof data === 'object' ? (data as Record<string, unknown>) : undefined,
+          defaultAction: 'password_login'
+        }) ?? undefined
+      : undefined
+
   return {
     errCode,
     errMsg,
     errDlt,
     data,
-    verify
+    verify,
+    captcha
   }
 }
 

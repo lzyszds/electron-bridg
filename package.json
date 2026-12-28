@@ -20,6 +20,7 @@
     "build:mac:arm64": "npm run build && electron-builder --mac --arm64",
     "build:mac:x64": "npm run build && electron-builder --mac --x64",
     "build:mac:unsigned": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac",
+    "install:mac:fast": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --dir -c.mac.identity=null -c.mac.notarize=false && rm -rf \"/Applications/生态调试.app\" && ditto \"release/mac-arm64/生态调试.app\" \"/Applications/生态调试.app\" && xattr -cr \"/Applications/生态调试.app\" && open \"/Applications/生态调试.app\"",
     "build:win": "npm run build && electron-builder --win",
     "build:win:x64": "npm run build && electron-builder --win --x64",
     "build:win:arm64": "npm run build && electron-builder --win --arm64",

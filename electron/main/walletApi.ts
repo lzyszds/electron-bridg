@@ -2,13 +2,20 @@ import { createCipheriv, publicEncrypt, randomBytes, constants, createHmac } fro
 import axios, { type AxiosInstance, type InternalAxiosRequestConfig } from 'axios'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from 'electron'
-import { loadConfig, type EnvMode } from './config'
+import { loadConfig, getClientVersion, type EnvMode } from './config'
 import { getMachineId } from './api'
 import { getProxyAgent } from './proxy'
 import { getAuthTokens, getStore, saveWalletSession } from './auth'
+import { getWalletCaptchaAction } from '../shared/verify'
 
-let cachedPubKey: string | null = null
-let pubKeyPromise: Promise<string> | null = null
+const cachedPubKeys = new Map<string, string>()
+const pubKeyPromises = new Map<string, Promise<string>>()
+
+function resolveActiveEnv(envMode?: EnvMode): EnvMode {
+  const cfg = loadConfig()
+  const raw = envMode || cfg.envMode || 'prod'
+  return raw === 'local' ? (cfg.localBackend || 'test') : raw
+}
 
 export function encryptRequestData(data: Record<string, unknown>, publicKeyPem: string) {
   const aesKey = randomBytes(32)
@@ -31,12 +38,15 @@ export function encryptRequestData(data: Record<string, unknown>, publicKeyPem: 
 }
 
 export async function fetchPubKey(walletUrl: string): Promise<string> {
-  if (cachedPubKey) return cachedPubKey
-  if (pubKeyPromise) return pubKeyPromise
+  const cacheKey = walletUrl.replace(/\/+$/, '')
+  const cached = cachedPubKeys.get(cacheKey)
+  if (cached) return cached
+  const inflight = pubKeyPromises.get(cacheKey)
+  if (inflight) return inflight
   // getConfig 是公开配置：必须带 DeviceId 等设备头，但不能带 Authorization。
   // 本地若残留已失效 token，服务端会直接返回「token已失效」且 ResData 为空，
   // 浏览器无鉴权直访则正常 —— 两者差异就在这里。
-  const headers = {
+  const headers: Record<string, string> = {
     ...buildWalletHeaders(),
     Authorization: '',
     'Kbit-Token': ''
@@ -44,16 +54,41 @@ export async function fetchPubKey(walletUrl: string): Promise<string> {
   console.log(
     `[Wallet Request Headers] DeviceId=${headers.DeviceId} Deviceld=${headers.Deviceld} platform=${headers.platform} deviceType=${headers.deviceType} Version=${headers.Version} (getConfig 取公钥)`
   )
-  pubKeyPromise = axios
-    .get(`${walletUrl}/v1/common/getConfig`, {
-      timeout: 15000,
-      proxy: false,
-      httpsAgent: getProxyAgent(),
-      httpAgent: getProxyAgent(),
-      // 这里必须带上完整的设备/应用头。该接口不带 DeviceId 会被服务端拒绝
-      // （报「设备ID无效或缺失」），进而导致整个钱包链路拿不到公钥、所有 POST 全部失败。
-      headers
-    })
+  const task = (async () => {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 15000)
+      try {
+        const resp = await fetch(`${cacheKey}/v1/common/getConfig`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal
+        })
+        const text = await resp.text()
+        try {
+          return { data: JSON.parse(text) }
+        } catch {
+          return { data: text }
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch (fetchErr) {
+      const agent = getProxyAgent()
+      if (!agent) throw fetchErr
+      console.warn(
+        `[Wallet] fetch getConfig 失败，尝试代理回退:`,
+        fetchErr instanceof Error ? fetchErr.message : fetchErr
+      )
+      return axios.get(`${cacheKey}/v1/common/getConfig`, {
+        timeout: 15000,
+        proxy: false,
+        httpsAgent: agent,
+        httpAgent: agent,
+        headers
+      })
+    }
+  })()
     .then((r) => {
       // 兼容大驼峰/小驼峰，线上返回的是 ResData
       const body = r.data ?? {}
@@ -73,12 +108,12 @@ export async function fetchPubKey(walletUrl: string): Promise<string> {
         console.error('[Wallet] getConfig 未返回 pubKey，响应原文:', JSON.stringify(body))
         throw new Error('getConfig 未返回 pubKey')
       }
-      cachedPubKey = key as string
-      return cachedPubKey
+      cachedPubKeys.set(cacheKey, key as string)
+      return key as string
     })
     .catch((err) => {
       console.error(
-        `[Wallet] 获取钱包公钥失败 GET ${walletUrl}/v1/common/getConfig ->`,
+        `[Wallet] 获取钱包公钥失败 GET ${cacheKey}/v1/common/getConfig ->`,
         err?.response?.status ?? 'No Response',
         err?.message
       )
@@ -88,9 +123,10 @@ export async function fetchPubKey(walletUrl: string): Promise<string> {
       throw err
     })
     .finally(() => {
-      pubKeyPromise = null
+      pubKeyPromises.delete(cacheKey)
     })
-  return pubKeyPromise
+  pubKeyPromises.set(cacheKey, task)
+  return task
 }
 
 /** 从 wallet JWT 解析 userSecret（后端 HMAC 验签用的密钥） */
@@ -145,7 +181,7 @@ const walletSessionCache = new Map<string, { token: string; secretKey: string }>
  * 写入 store，并返回给 H5 用于内存态凭据（H5 的 auth 存在内存里，不落 localStorage）。
  */
 export async function refreshWalletSession(envMode?: EnvMode): Promise<{ token: string; secretKey: string }> {
-  const env = envMode || (loadConfig().envMode || 'prod') as EnvMode
+  const env = resolveActiveEnv(envMode)
   const store = getStore(env)
   const candidates = Array.from(new Set([store.walletToken, store.token].filter(Boolean))) as string[]
   if (candidates.length === 0) return { token: '', secretKey: '' }
@@ -164,7 +200,9 @@ export async function refreshWalletSession(envMode?: EnvMode): Promise<{ token: 
         {
           headers: { ...buildWalletHeaders(), Authorization: '', 'Kbit-Token': '' },
           timeout: 15000,
-          proxy: false
+          proxy: false,
+          httpsAgent: getProxyAgent(),
+          httpAgent: getProxyAgent()
         }
       )
       const body = resp.data as Record<string, any> | undefined
@@ -244,7 +282,8 @@ function sanitizeForLog(data: unknown): unknown {
  */
 export function buildWalletHeaders(): Record<string, string> {
   const deviceId = getMachineId()
-  const envMode = (loadConfig().envMode || 'prod') as EnvMode
+  const { version, fullVersion } = getClientVersion()
+  const envMode = resolveActiveEnv()
   const tokens = getAuthTokens(envMode)
   const walletToken = tokens.walletToken || tokens.token || ''
   return {
@@ -255,11 +294,11 @@ export function buildWalletHeaders(): Record<string, string> {
     'User-Agent': 'android',
     AppType: 'QQLink',
     'Accept-Language': 'zh-CN',
-    'Terminal-Version': '2.0.19',
+    'Terminal-Version': version,
     // Flutter 同时下发 DeviceId 与 Deviceld 两个头（后者结尾为小写 L）
     DeviceId: deviceId,
     Deviceld: deviceId,
-    Version: 'android-2.0.19',
+    Version: fullVersion,
     // 签名密钥来自 walletToken 内的 userSecret（见 applyWalletSignature）
     'Kbit-Token': `Bearer ${tokens.kbitToken || ''}`
   }
@@ -284,7 +323,7 @@ function isPublicWalletPath(url?: string): boolean {
 function applyWalletSignature(config: InternalAxiosRequestConfig): void {
   if (config.headers?.['X-Signature']) return
 
-  const envMode = (loadConfig().envMode || 'prod') as EnvMode
+  const envMode = resolveActiveEnv()
   const tokens = getAuthTokens(envMode)
 
   // Flutter genSign: final data = options.data ?? options.queryParameters;
@@ -403,8 +442,27 @@ walletRequest.interceptors.response.use(
 export async function sendEmailCode(params: {
   email: string
   codeType: number
-}): Promise<{ errCode?: number; errMsg?: string }> {
-  const { data } = await walletRequest.post('/v1/user/sendEmailCode', params)
+  captchaProvider?: string
+  captchaToken?: string
+  captchaAction?: string
+}): Promise<{ errCode?: number; errMsg?: string; errDlt?: string; data?: Record<string, unknown>; ResData?: Record<string, unknown> }> {
+  const body: Record<string, unknown> = {
+    email: params.email,
+    codeType: params.codeType
+  }
+  const token = params.captchaToken?.trim()
+  if (token) {
+    body.captchaToken = token
+    // 对齐 Android WalletApiClient.sendEmailCodeInternal：captchaProvider 固定为 turnstile
+    body.captchaProvider = 'turnstile'
+    body.captchaAction = params.captchaAction?.trim() || getWalletCaptchaAction(params.codeType)
+  } else if (params.captchaProvider?.trim()) {
+    body.captchaProvider = params.captchaProvider.trim()
+    if (params.captchaAction?.trim()) {
+      body.captchaAction = params.captchaAction.trim()
+    }
+  }
+  const { data } = await walletRequest.post('/v1/user/sendEmailCode', body)
   return data ?? {}
 }
 

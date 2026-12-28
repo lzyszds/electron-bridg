@@ -4,6 +4,7 @@ import type { WsMessageEvent, WsStatusEvent } from '../shared/ws'
 
 // 只做 type import，避免 shared/ws 运行时常量被拆进 preload 的 chunks/ 共享包
 const WS_CHANNELS = {
+  CLIENT_SEND: 'usstock-ws:client-send',
   MESSAGE: 'usstock-ws:message',
   STATUS: 'usstock-ws:status',
   GET_STATUS: 'usstock-ws:get-status'
@@ -26,6 +27,18 @@ interface LoginParams {
   emailCode?: string
   googleCode?: string
   envMode?: string
+  captchaProvider?: string
+  captchaToken?: string
+  captchaAction?: string
+}
+
+interface CaptchaRequirement {
+  provider: string
+  reason: 'required' | 'invalid' | 'expired'
+  action: string
+  siteKey?: string
+  pageUrl?: string
+  message?: string
 }
 
 interface LoginResult {
@@ -41,6 +54,8 @@ interface LoginResult {
   errDlt?: string
   /** errCode 为 20016 时服务端要求的安全验证 */
   verify?: { email: string; verifiys: string[] }
+  /** 服务端要求 Cloudflare Turnstile 人机验证时返回 */
+  captcha?: CaptchaRequirement
 }
 
 interface AuthInfo {
@@ -62,8 +77,15 @@ interface AuthTokens {
   chatToken: string
 }
 
+interface EnvDomainConfig {
+  h5BaseUrl: string
+  walletUrl: string
+  apiBaseUrl: string
+}
+
 interface AppConfig {
-  envMode?: 'prod' | 'test'
+  envMode?: 'prod' | 'test' | 'local'
+  localBackend?: 'prod' | 'test'
   h5BaseUrl: string
   webviewUrl: string
   lastModuleId?: string
@@ -71,8 +93,12 @@ interface AppConfig {
   withDebugParams: boolean
   apiBaseUrl: string
   walletUrl: string
+  envDomains?: Partial<Record<'prod' | 'test' | 'local', EnvDomainConfig>>
   usStockWsUrl?: string
   usStockWsApiKey?: string
+  appVersion?: string
+  turnstileSiteKey?: string
+  turnstilePageUrl?: string
   proxy: { enabled: boolean; url: string }
 }
 
@@ -108,6 +134,30 @@ const bridgeApi: BridgeApi = {
   getPreloadPath: (): Promise<string> =>
     ipcRenderer.invoke(BRIDGE_CHANNELS.GET_PRELOAD_PATH),
 
+  getEcoPreloadPath: (): Promise<string> =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.GET_ECO_PRELOAD_PATH),
+
+  listEcoApps: (envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_LIST_APPS, envMode),
+
+  getEcoAuthCode: (payload, envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_GET_AUTH_CODE, payload, envMode),
+
+  fetchEcoPayAmount: (payload, envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_PAY_AMOUNT, payload, envMode),
+
+  confirmEcoPay: (payload, envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_PAY_CONFIRM, payload, envMode),
+
+  cancelEcoPay: (payload, envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_PAY_CANCEL, payload, envMode),
+
+  fetchEcoPayChainCoins: (envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_PAY_CHAIN_COINS, envMode),
+
+  fetchEcoUserInfo: (envMode?: string) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.ECO_USER_INFO, envMode),
+
   openExternal: (url: string): Promise<void> =>
     ipcRenderer.invoke(BRIDGE_CHANNELS.OPEN_EXTERNAL, url),
 
@@ -140,6 +190,9 @@ const bridgeApi: BridgeApi = {
     }
   },
 
+  sendUsStockWs: (payload: { kind?: 'public' | 'private'; text: string }) =>
+    ipcRenderer.invoke(WS_CHANNELS.CLIENT_SEND, payload),
+
   onUsStockWsMessage: (callback: (event: WsMessageEvent) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, data: WsMessageEvent) => callback(data)
     ipcRenderer.on(WS_CHANNELS.MESSAGE, listener)
@@ -164,6 +217,22 @@ const bridgeApi: BridgeApi = {
 
   toggleWebviewDevTools: (): void => {
     ipcRenderer.send('devtools:toggleWebview')
+  },
+
+  setTouchEmulation: (webContentsId: number, enabled: boolean) =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.SET_TOUCH_EMULATION, webContentsId, enabled),
+
+  onTouchEmulationState: (
+    callback: (payload: { webContentsId: number; enabled: boolean; reason?: string }) => void
+  ) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { webContentsId: number; enabled: boolean; reason?: string }
+    ) => callback(payload)
+    ipcRenderer.on(BRIDGE_CHANNELS.TOUCH_EMULATION_STATE, listener)
+    return () => {
+      ipcRenderer.removeListener(BRIDGE_CHANNELS.TOUCH_EMULATION_STATE, listener)
+    }
   }
 }
 
@@ -173,8 +242,27 @@ const authApi = {
   login: (params: LoginParams): Promise<LoginResult> =>
     ipcRenderer.invoke('auth:login', params),
 
-  sendEmailCode: (params: { email: string; codeType: number }): Promise<{ success: boolean; errMsg?: string }> =>
-    ipcRenderer.invoke('auth:sendEmailCode', params),
+  sendEmailCode: (params: {
+    email: string
+    codeType: number
+    captchaProvider?: string
+    captchaToken?: string
+    captchaAction?: string
+  }): Promise<{
+    success: boolean
+    errCode?: number
+    errMsg?: string
+    captcha?: CaptchaRequirement
+  }> => ipcRenderer.invoke('auth:sendEmailCode', params),
+
+  solveCaptcha: (req: CaptchaRequirement): Promise<{
+    success: boolean
+    provider?: string
+    token?: string
+    action?: string
+    cancelled?: boolean
+    errMsg?: string
+  }> => ipcRenderer.invoke('auth:solveCaptcha', req),
 
   getToken: (env?: string): Promise<string> =>
     ipcRenderer.invoke('auth:getToken', env),

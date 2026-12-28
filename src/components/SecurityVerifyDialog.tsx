@@ -76,9 +76,11 @@ function CodeInput({ onChange }: { onChange: (code: string) => void }) {
 
 function EmailVerifySection({
   email,
+  emailCodeType = EMAIL_CODE_TYPE_LOGIN,
   onCodeChange
 }: {
   email: string
+  emailCodeType?: number
   onCodeChange: (code: string) => void
 }) {
   const [countdown, setCountdown] = useState(0)
@@ -110,7 +112,28 @@ function EmailVerifySection({
     setSendError('')
     try {
       setSending(true)
-      const result = await window.auth?.sendEmailCode({ email, codeType: EMAIL_CODE_TYPE_LOGIN })
+      let result = await window.auth?.sendEmailCode({ email, codeType: emailCodeType })
+      let captchaAttempts = 0
+      while (result && !result.success && result.captcha && captchaAttempts < 2) {
+        captchaAttempts += 1
+        console.log('[SecurityVerifyDialog] 发送验证码需要 Cloudflare Turnstile 人机验证 ->', result.captcha)
+        if (!window.auth?.solveCaptcha) {
+          setSendError('当前窗口不支持弹出 Cloudflare 人机验证')
+          return
+        }
+        const captchaRes = await window.auth.solveCaptcha(result.captcha)
+        if (!captchaRes?.success || !captchaRes.token) {
+          setSendError(captchaRes?.errMsg || (captchaRes?.cancelled ? '已取消人机验证' : '人机验证未完成'))
+          return
+        }
+        result = await window.auth.sendEmailCode({
+          email,
+          codeType: emailCodeType,
+          captchaProvider: captchaRes.provider || 'turnstile',
+          captchaToken: captchaRes.token,
+          captchaAction: captchaRes.action || result.captcha.action
+        })
+      }
       if (!result?.success) {
         setSendError(result?.errMsg || '发送验证码失败')
         return
@@ -163,6 +186,7 @@ export interface SecurityVerifyDialogProps {
   open: boolean
   email: string
   verifiys: string[]
+  emailCodeType?: number
   submitting?: boolean
   error?: string
   onClose: () => void
@@ -173,6 +197,7 @@ export default function SecurityVerifyDialog({
   open,
   email,
   verifiys,
+  emailCodeType = EMAIL_CODE_TYPE_LOGIN,
   submitting = false,
   error = '',
   onClose,
@@ -238,7 +263,7 @@ export default function SecurityVerifyDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-4"
       onClick={onClose}
     >
       <div
@@ -259,12 +284,12 @@ export default function SecurityVerifyDialog({
         <div className="p-6">
           {multiStep ? (
             step === 0 ? (
-              <EmailVerifySection email={email} onCodeChange={setEmailCode} />
+              <EmailVerifySection email={email} emailCodeType={emailCodeType} onCodeChange={setEmailCode} />
             ) : (
               <GoogleVerifySection onCodeChange={setGoogleCode} />
             )
           ) : needEmail ? (
-            <EmailVerifySection email={email} onCodeChange={setEmailCode} />
+            <EmailVerifySection email={email} emailCodeType={emailCodeType} onCodeChange={setEmailCode} />
           ) : (
             <GoogleVerifySection onCodeChange={setGoogleCode} />
           )}

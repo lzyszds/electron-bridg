@@ -69,31 +69,52 @@ function getStorePath(env?: EnvMode): string {
   return envPath
 }
 
-function loadStore(env?: EnvMode): AuthStore {
+function readRawStoreFile(filePath: string): AuthStore | null {
   try {
-    const path = getStorePath(env)
-    if (existsSync(path)) {
-      const store: AuthStore = { ...defaults, ...JSON.parse(readFileSync(path, 'utf-8')) }
-      // 如果当前 env 的 store 缺少有效 token，检查旧版 legacy auth.json 并自动回填
-      if (!store.token && !store.chatToken && !store.walletToken) {
-        const legacyPath = join(app.getPath('userData'), 'auth', 'auth.json')
-        if (existsSync(legacyPath)) {
-          try {
-            const legacyStore = JSON.parse(readFileSync(legacyPath, 'utf-8'))
-            if (legacyStore.token || legacyStore.chatToken || legacyStore.walletToken) {
-              const merged: AuthStore = { ...defaults, ...legacyStore }
-              saveStore(merged, env)
-              return merged
-            }
-          } catch {}
-        }
+    if (!existsSync(filePath)) return null
+    return { ...defaults, ...JSON.parse(readFileSync(filePath, 'utf-8')) }
+  } catch {
+    return null
+  }
+}
+
+function hasAnyToken(store: AuthStore | null): store is AuthStore {
+  return Boolean(store && (store.token || store.chatToken || store.walletToken))
+}
+
+function loadStore(env?: EnvMode): AuthStore {
+  const currentEnv = resolveEnv(env)
+  try {
+    const path = getStorePath(currentEnv)
+    const store = readRawStoreFile(path)
+    if (hasAnyToken(store)) {
+      return withMemorySecrets(store, currentEnv)
+    }
+
+    // 当前环境无 token 时，优先复用另一环境（prod <-> test）的有效 token（正式与测试 token 通用场景）
+    const dir = join(app.getPath('userData'), 'auth')
+    const fallbackEnvs: EnvMode[] = currentEnv === 'prod' ? ['test'] : ['prod']
+    for (const fbEnv of fallbackEnvs) {
+      const fbStore = readRawStoreFile(join(dir, `auth_${fbEnv}.json`))
+      if (hasAnyToken(fbStore)) {
+        return withMemorySecrets(fbStore, fbEnv)
       }
-      return withMemorySecrets(store, env)
+    }
+
+    // 兼容旧版 legacy auth.json
+    const legacyStore = readRawStoreFile(join(dir, 'auth.json'))
+    if (hasAnyToken(legacyStore)) {
+      saveStore(legacyStore, currentEnv)
+      return withMemorySecrets(legacyStore, currentEnv)
+    }
+
+    if (store) {
+      return withMemorySecrets(store, currentEnv)
     }
   } catch (e) {
-    console.error(`[Auth] 读取存储失败 (${resolveEnv(env)}):`, e)
+    console.error(`[Auth] 读取存储失败 (${currentEnv}):`, e)
   }
-  return withMemorySecrets({ ...defaults }, env)
+  return withMemorySecrets({ ...defaults }, currentEnv)
 }
 
 // 私有 WS 凭证只在内存里，随进程退出失效，避免敏感 secret 落盘
@@ -222,8 +243,25 @@ export function isTokenValid(env?: EnvMode): boolean {
 }
 
 export function clearToken(env?: EnvMode) {
-  delete memorySecrets[resolveEnv(env)]
-  saveStore({ ...defaults }, env)
+  const currentEnv = resolveEnv(env)
+  delete memorySecrets[currentEnv]
+  saveStore({ ...defaults }, currentEnv)
+
+  // 未显式指定环境时才连带清理另一环境；指定环境退出时保留另一环境的本地 token，便于无感切换
+  if (!env) {
+    const otherEnv: EnvMode = currentEnv === 'prod' ? 'test' : 'prod'
+    delete memorySecrets[otherEnv]
+    saveStore({ ...defaults }, otherEnv)
+  }
+
+  // 清理旧版 legacy auth.json，防止被兜底逻辑重新加载
+  const dir = join(app.getPath('userData'), 'auth')
+  const legacyPath = join(dir, 'auth.json')
+  if (existsSync(legacyPath)) {
+    try {
+      writeFileSync(legacyPath, JSON.stringify(defaults, null, 2), 'utf-8')
+    } catch {}
+  }
 }
 
 export function getAuthInfo(env?: EnvMode): AuthStore {

@@ -2,20 +2,33 @@ import { useEffect, useState } from 'react'
 import { useBridgeStore } from '../store/useBridgeStore'
 import { DEVICE_PROFILES } from '../bridge/device-profiles'
 import type { AuthConfig } from '../bridge/types'
-import { H5_MODULES, BASE_URL_PRESETS, MODULE_CATEGORIES, buildModuleUrl } from '../config/modules'
+import { H5_MODULES, BASE_URL_PRESETS, MODULE_CATEGORIES, ENV_MODES, buildModuleUrl, isLocalUrl, type EnvMode } from '../config/modules'
 import { cn } from '../lib/utils'
 import { Settings, Globe, Server, ShieldCheck, X, Copy, Check } from 'lucide-react'
 
+export interface EnvDomainConfig {
+  h5BaseUrl: string
+  walletUrl: string
+  apiBaseUrl: string
+  turnstileSiteKey?: string
+  turnstilePageUrl?: string
+}
+
 export interface AppConfig {
-  envMode?: 'prod' | 'test' | 'local'
+  envMode?: EnvMode
   localBackend?: 'prod' | 'test'
   h5BaseUrl: string
+  localH5BaseUrl?: string
   webviewUrl: string
   lastModuleId?: string
   locale: string
   withDebugParams: boolean
   apiBaseUrl: string
   walletUrl: string
+  envDomains?: Partial<Record<EnvMode, EnvDomainConfig>>
+  appVersion?: string
+  turnstileSiteKey?: string
+  turnstilePageUrl?: string
   proxy: {
     enabled: boolean
     url: string
@@ -41,15 +54,24 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
   useEffect(() => {
     if (!open) return
     window.appConfig?.getConfig().then((c) => {
+      const mode = c.envMode || 'prod'
+      const preset = ENV_MODES[mode]
+      const activeEnv = c.envDomains?.[mode]
       setCfg({
-        envMode: c.envMode || 'prod',
-        h5BaseUrl: c.h5BaseUrl || 'https://module.qqlink.live',
-        webviewUrl: c.webviewUrl || 'https://module.qqlink.live/zh-hans/financial/usStocks?safeArea=50&vconsole=yes',
+        envMode: mode,
+        localBackend: c.localBackend,
+        h5BaseUrl: c.h5BaseUrl || preset.h5BaseUrl,
+        localH5BaseUrl: c.localH5BaseUrl || ENV_MODES.local.h5BaseUrl,
+        webviewUrl: c.webviewUrl || buildModuleUrl(preset.h5BaseUrl, 'financial/usStocks', c.locale || 'zh-hans', c.withDebugParams ?? true),
         lastModuleId: c.lastModuleId || 'financial-usStocks',
         locale: c.locale || 'zh-hans',
         withDebugParams: c.withDebugParams ?? true,
-        apiBaseUrl: c.apiBaseUrl || 'https://chat.qqlink.live/chat',
-        walletUrl: c.walletUrl || 'https://api.qqlink.live',
+        apiBaseUrl: activeEnv?.apiBaseUrl || c.apiBaseUrl || preset.apiBaseUrl,
+        walletUrl: activeEnv?.walletUrl || c.walletUrl || preset.walletUrl,
+        envDomains: c.envDomains || {},
+        appVersion: c.appVersion || '2.0.25',
+        turnstileSiteKey: activeEnv?.turnstileSiteKey || preset.turnstileSiteKey,
+        turnstilePageUrl: activeEnv?.turnstilePageUrl || preset.turnstilePageUrl,
         proxy: c.proxy || { enabled: true, url: 'http://127.0.0.1:7890' }
       })
     })
@@ -70,32 +92,117 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
   // 当环境/模块/语言变更时，辅助重新计算 URL
   const updateBaseUrl = (newBase: string) => {
     const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
-    const nextUrl = buildModuleUrl(newBase, selectedMod.path, cfg.locale, cfg.withDebugParams)
-    setCfg({ ...cfg, h5BaseUrl: newBase, webviewUrl: nextUrl })
+    const nextUrl = buildModuleUrl(newBase, selectedMod.path, cfg.locale, cfg.withDebugParams, selectedMod.defaultParams)
+    if (isLocalUrl(newBase)) {
+      setCfg({ ...cfg, h5BaseUrl: newBase, localH5BaseUrl: newBase, webviewUrl: nextUrl })
+    } else {
+      const activeMode: EnvMode = cfg.envMode || 'prod'
+      setCfg({
+        ...cfg,
+        h5BaseUrl: newBase,
+        webviewUrl: nextUrl,
+        envDomains: {
+          ...(cfg.envDomains || {}),
+          [activeMode]: {
+            h5BaseUrl: newBase,
+            walletUrl: cfg.walletUrl,
+            apiBaseUrl: cfg.apiBaseUrl
+          }
+        }
+      })
+    }
+  }
+
+  const updateLocalBaseUrl = (newLocalBase: string) => {
+    const nextLocal = newLocalBase.trim()
+    const isCurrentlyLocal = isLocalUrl(cfg.h5BaseUrl)
+    if (isCurrentlyLocal && nextLocal) {
+      const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
+      const nextUrl = buildModuleUrl(nextLocal, selectedMod.path, cfg.locale, cfg.withDebugParams, selectedMod.defaultParams)
+      setCfg({ ...cfg, localH5BaseUrl: newLocalBase, h5BaseUrl: nextLocal, webviewUrl: nextUrl })
+    } else {
+      setCfg({ ...cfg, localH5BaseUrl: newLocalBase })
+    }
   }
 
   const updateModule = (modId: string) => {
     const selectedMod = H5_MODULES.find((m) => m.id === modId) || H5_MODULES[0]
-    const nextUrl = buildModuleUrl(cfg.h5BaseUrl, selectedMod.path, cfg.locale, cfg.withDebugParams)
+    const nextUrl = buildModuleUrl(cfg.h5BaseUrl, selectedMod.path, cfg.locale, cfg.withDebugParams, selectedMod.defaultParams)
     setCfg({ ...cfg, lastModuleId: modId, webviewUrl: nextUrl })
   }
 
   const updateLocale = (newLocale: string) => {
     const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
-    const nextUrl = buildModuleUrl(cfg.h5BaseUrl, selectedMod.path, newLocale, cfg.withDebugParams)
+    const nextUrl = buildModuleUrl(cfg.h5BaseUrl, selectedMod.path, newLocale, cfg.withDebugParams, selectedMod.defaultParams)
     setCfg({ ...cfg, locale: newLocale, webviewUrl: nextUrl })
   }
 
   const updateDebugParams = (val: boolean) => {
     const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
-    const nextUrl = buildModuleUrl(cfg.h5BaseUrl, selectedMod.path, cfg.locale, val)
+    const nextUrl = buildModuleUrl(cfg.h5BaseUrl, selectedMod.path, cfg.locale, val, selectedMod.defaultParams)
     setCfg({ ...cfg, withDebugParams: val, webviewUrl: nextUrl })
+  }
+
+  const switchModeInDialog = (targetMode: 'prod' | 'test') => {
+    const prevMode: EnvMode = cfg.envMode || 'prod'
+    // 如果当前停在本地地址，切环境时不要用 localhost 覆盖旧环境的线上域名缓存
+    const prevOnlineBase = isLocalUrl(cfg.h5BaseUrl)
+      ? cfg.envDomains?.[prevMode]?.h5BaseUrl || ENV_MODES[prevMode].h5BaseUrl
+      : cfg.h5BaseUrl
+    const nextEnvDomains: Partial<Record<EnvMode, EnvDomainConfig>> = {
+      ...(cfg.envDomains || {}),
+      [prevMode]: {
+        h5BaseUrl: prevOnlineBase,
+        walletUrl: cfg.walletUrl,
+        apiBaseUrl: cfg.apiBaseUrl,
+        turnstileSiteKey: cfg.turnstileSiteKey,
+        turnstilePageUrl: cfg.turnstilePageUrl
+      }
+    }
+    const cachedTarget = nextEnvDomains[targetMode]
+    const preset = ENV_MODES[targetMode]
+    const nextBase = cachedTarget?.h5BaseUrl || preset.h5BaseUrl
+    const nextWallet = cachedTarget?.walletUrl || preset.walletUrl
+    const nextApi = cachedTarget?.apiBaseUrl || preset.apiBaseUrl
+    const nextTurnstileSiteKey = cachedTarget?.turnstileSiteKey || preset.turnstileSiteKey
+    const nextTurnstilePageUrl = cachedTarget?.turnstilePageUrl || preset.turnstilePageUrl
+    const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
+    const nextUrl = buildModuleUrl(nextBase, selectedMod.path, cfg.locale, cfg.withDebugParams, selectedMod.defaultParams)
+    setCfg({
+      ...cfg,
+      envMode: targetMode,
+      h5BaseUrl: nextBase,
+      walletUrl: nextWallet,
+      apiBaseUrl: nextApi,
+      turnstileSiteKey: nextTurnstileSiteKey,
+      turnstilePageUrl: nextTurnstilePageUrl,
+      webviewUrl: nextUrl,
+      envDomains: nextEnvDomains
+    })
   }
 
   const handleSave = async () => {
     setSaving(true)
     try {
-      const saved = await window.appConfig?.setConfig(cfg)
+      const activeMode: EnvMode = cfg.envMode || 'prod'
+      const safeOnlineBase = isLocalUrl(cfg.h5BaseUrl)
+        ? cfg.envDomains?.[activeMode]?.h5BaseUrl || ENV_MODES[activeMode].h5BaseUrl
+        : cfg.h5BaseUrl
+      const payload: AppConfig = {
+        ...cfg,
+        localH5BaseUrl: (cfg.localH5BaseUrl || ENV_MODES.local.h5BaseUrl).trim().replace(/\/+$/, ''),
+        envDomains: {
+          ...(cfg.envDomains || {}),
+          [activeMode]: {
+            h5BaseUrl: safeOnlineBase,
+            walletUrl: cfg.walletUrl,
+            apiBaseUrl: cfg.apiBaseUrl,
+            turnstileSiteKey: cfg.turnstileSiteKey,
+            turnstilePageUrl: cfg.turnstilePageUrl
+          }
+        }
+      }
+      const saved = await window.appConfig?.setConfig(payload)
       if (saved) {
         setCfg(saved)
         onSaved?.(saved)
@@ -109,16 +216,36 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
   }
 
   const handleResetDefaults = async () => {
-    if (!confirm('确定要恢复默认设置吗？')) return
+    if (!confirm('确定要恢复默认设置吗？这会清除已缓存的自定义域名。')) return
     const defaultCfg: AppConfig = {
       envMode: 'prod',
-      h5BaseUrl: 'https://module.qqlink.live',
-      webviewUrl: 'https://module.qqlink.live/zh-hans/financial/usStocks?safeArea=0&vconsole=yes',
+      h5BaseUrl: 'https://module.qlyngo.com',
+      localH5BaseUrl: ENV_MODES.local.h5BaseUrl,
+      webviewUrl: 'https://module.qlyngo.com/zh-hans/financial/usStocks?safeArea=0&vconsole=yes',
       lastModuleId: 'financial-usStocks',
       locale: 'zh-hans',
       withDebugParams: true,
-      apiBaseUrl: 'https://chat.qqlink.live/chat',
-      walletUrl: 'https://api.qqlink.live',
+      apiBaseUrl: 'https://chat.qlyngo.com/chat',
+      walletUrl: 'https://api.qlyngo.com',
+      envDomains: {
+        prod: {
+          h5BaseUrl: ENV_MODES.prod.h5BaseUrl,
+          walletUrl: ENV_MODES.prod.walletUrl,
+          apiBaseUrl: ENV_MODES.prod.apiBaseUrl,
+          turnstileSiteKey: ENV_MODES.prod.turnstileSiteKey,
+          turnstilePageUrl: ENV_MODES.prod.turnstilePageUrl
+        },
+        test: {
+          h5BaseUrl: ENV_MODES.test.h5BaseUrl,
+          walletUrl: ENV_MODES.test.walletUrl,
+          apiBaseUrl: ENV_MODES.test.apiBaseUrl,
+          turnstileSiteKey: ENV_MODES.test.turnstileSiteKey,
+          turnstilePageUrl: ENV_MODES.test.turnstilePageUrl
+        }
+      },
+      appVersion: '2.0.25',
+      turnstileSiteKey: '',
+      turnstilePageUrl: '',
       proxy: {
         enabled: true,
         url: 'http://127.0.0.1:7890'
@@ -227,19 +354,7 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                 </label>
                 <div className="grid grid-cols-2 gap-3">
                   <div
-                    onClick={() => {
-                      const nextBase = 'https://module.qqlink.live'
-                      const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
-                      const nextUrl = buildModuleUrl(nextBase, selectedMod.path, cfg.locale, cfg.withDebugParams)
-                      setCfg({
-                        ...cfg,
-                        envMode: 'prod',
-                        h5BaseUrl: nextBase,
-                        walletUrl: 'https://api.qqlink.live',
-                        apiBaseUrl: 'https://chat.qqlink.live/chat',
-                        webviewUrl: nextUrl
-                      })
-                    }}
+                    onClick={() => switchModeInDialog('prod')}
                     className={cn(
                       'p-3 rounded-xl border transition-all cursor-pointer flex flex-col gap-1',
                       cfg.envMode === 'prod' || !cfg.envMode
@@ -252,28 +367,16 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                         <span>🚀 正式环境 (main)</span>
                       </span>
                       <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-blue-100 dark:bg-blue-900 text-blue-700 dark:text-blue-300">
-                        .live
+                        PROD
                       </span>
                     </div>
                     <span className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                      https://module.qqlink.live
+                      {(cfg.envMode === 'prod' ? cfg.h5BaseUrl : cfg.envDomains?.prod?.h5BaseUrl) || ENV_MODES.prod.h5BaseUrl}
                     </span>
                   </div>
 
                   <div
-                    onClick={() => {
-                      const nextBase = 'https://module.vmorw.com'
-                      const selectedMod = H5_MODULES.find((m) => m.id === cfg.lastModuleId) || H5_MODULES[0]
-                      const nextUrl = buildModuleUrl(nextBase, selectedMod.path, cfg.locale, cfg.withDebugParams)
-                      setCfg({
-                        ...cfg,
-                        envMode: 'test',
-                        h5BaseUrl: nextBase,
-                        walletUrl: 'https://api.vmorw.com',
-                        apiBaseUrl: 'https://chat.vmorw.com/chat',
-                        webviewUrl: nextUrl
-                      })
-                    }}
+                    onClick={() => switchModeInDialog('test')}
                     className={cn(
                       'p-3 rounded-xl border transition-all cursor-pointer flex flex-col gap-1',
                       cfg.envMode === 'test'
@@ -286,11 +389,11 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                         <span>🧪 测试环境 (test SPA)</span>
                       </span>
                       <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300">
-                        .buzz
+                        TEST
                       </span>
                     </div>
                     <span className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                      https://module.vmorw.com (全桥接)
+                      {(cfg.envMode === 'test' ? cfg.h5BaseUrl : cfg.envDomains?.test?.h5BaseUrl) || ENV_MODES.test.h5BaseUrl}
                     </span>
                   </div>
                 </div>
@@ -320,13 +423,49 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                     ))}
                   </div>
                 </div>
-                <input
+                  <input
                   type="text"
                   className="w-full px-3 py-2 bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-xs font-mono text-zinc-800 dark:text-zinc-200"
                   value={cfg.h5BaseUrl}
                   onChange={(e) => updateBaseUrl(e.target.value)}
-                    placeholder="https://module.qqlink.live"
+                    placeholder="https://module.qlyngo.com"
                 />
+              </div>
+
+              {/* 本地开发 H5 地址（与正式/测试域名独立保存，切换环境不会互相覆盖） */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    本地开发 H5 地址 (localH5BaseUrl)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {['http://localhost:8888', 'http://localhost:5173', 'http://localhost:3000'].map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => updateLocalBaseUrl(p)}
+                        className={cn(
+                          'text-[10px] px-2 py-0.5 rounded border transition-all cursor-pointer font-mono',
+                          (cfg.localH5BaseUrl || ENV_MODES.local.h5BaseUrl) === p
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-700 font-bold dark:bg-emerald-900/30 dark:border-emerald-700 dark:text-emerald-300'
+                            : 'border-zinc-200 text-zinc-500 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-400'
+                        )}
+                      >
+                        {p.replace('http://', '')}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  className="w-full px-3 py-2 bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all text-xs font-mono text-zinc-800 dark:text-zinc-200"
+                  value={cfg.localH5BaseUrl || ENV_MODES.local.h5BaseUrl}
+                  onChange={(e) => updateLocalBaseUrl(e.target.value)}
+                  placeholder="http://localhost:8888"
+                />
+                <p className="text-[10px] text-zinc-400">
+                  顶栏开启「本地」开关时使用此地址，与正式/测试环境域名独立记忆，切换时不再跳回 8888。
+                </p>
               </div>
 
               {/* 语言与调试参数 */}
@@ -419,10 +558,10 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                     className="w-full px-3 py-2 bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-xs font-mono text-zinc-800 dark:text-zinc-200"
                     value={cfg.apiBaseUrl}
                     onChange={(e) => setCfg({ ...cfg, apiBaseUrl: e.target.value })}
-                    placeholder="https://chat.qqlink.live/chat"
+                    placeholder="https://chat.qlyngo.com/chat"
                   />
                   <p className="text-[10px] text-zinc-400">
-                    用于账号登录 API 接口（默认: https://chat.qqlink.live/chat）
+                    用于账号登录 API 接口（默认: https://chat.qlyngo.com/chat）
                   </p>
                 </div>
 
@@ -436,6 +575,60 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
                     value={cfg.walletUrl}
                     onChange={(e) => setCfg({ ...cfg, walletUrl: e.target.value })}
                     placeholder="https://api.wallet8.top"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    客户端版本号 (appVersion)
+                  </label>
+                  <input
+                    type="text"
+                    className="w-full px-3 py-2 bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-xs font-mono text-zinc-800 dark:text-zinc-200"
+                    value={cfg.appVersion || ''}
+                    onChange={(e) => setCfg({ ...cfg, appVersion: e.target.value })}
+                    placeholder="2.0.25"
+                  />
+                  <p className="text-[10px] text-zinc-400">
+                    默认 2.0.25。自动同步请求头 Version: android-{((cfg.appVersion || '2.0.25').trim().replace(/^android-/i, '') || '2.0.25')}、Terminal-Version 与登录参数 version
+                  </p>
+                </div>
+              </div>
+
+              {/* Cloudflare Turnstile 人机验证（可选兜底） */}
+              <div className="space-y-3 pt-3 border-t border-zinc-100 dark:border-zinc-800">
+                <div>
+                  <h4 className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                    Cloudflare Turnstile 人机验证 (可选)
+                  </h4>
+                  <p className="text-[10px] text-zinc-400">
+                    当前环境：{cfg.envMode === 'test' ? '测试' : cfg.envMode === 'local' ? `本地（后端：${cfg.localBackend || 'test'}）` : '正式'}。优先从当前 apiBaseUrl 的 <span className="font-mono">/captcha/config</span> 自动获取，下面是当前环境的兜底配置。
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    Turnstile 承载页 URL (turnstilePageUrl)
+                  </label>
+                  <input
+                    type="text"
+                    className="w-full px-3 py-2 bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-xs font-mono text-zinc-800 dark:text-zinc-200"
+                    value={cfg.turnstilePageUrl || ''}
+                    onChange={(e) => setCfg({ ...cfg, turnstilePageUrl: e.target.value })}
+                    placeholder="https://static.qqlink.xxx/captcha/turnstile.html"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    Turnstile Site Key (turnstileSiteKey)
+                  </label>
+                  <input
+                    type="text"
+                    className="w-full px-3 py-2 bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-xs font-mono text-zinc-800 dark:text-zinc-200"
+                    value={cfg.turnstileSiteKey || ''}
+                    onChange={(e) => setCfg({ ...cfg, turnstileSiteKey: e.target.value })}
+                    placeholder="0x4AAAAAAA..."
                   />
                 </div>
               </div>

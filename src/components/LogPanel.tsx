@@ -23,6 +23,7 @@ import {
 import { useLogStore } from '../store/useLogStore'
 import type { LogEntry, LogSource, ElectronWirePayload } from '../bridge/types'
 import { cn } from '../lib/utils'
+import { WsDashboard } from './WsDashboard'
 
 type Filter = 'all' | LogSource
 
@@ -542,14 +543,30 @@ const LogRow = memo(function LogRow({ entry }: { entry: LogEntry }) {
               'inline-flex items-center gap-0.5 shrink-0 font-bold text-[10px]',
               entry.direction === 'in' ? 'text-emerald-600' : 'text-amber-600'
             )}
-            title={entry.direction === 'in' ? '调用桥接方法 (REQ)' : '接收桥接响应 (RES)'}
+            title={
+              entry.source === 'ws'
+                ? entry.direction === 'in'
+                  ? '服务端推送 (PUSH)'
+                  : '客户端下发 (SEND)'
+                : entry.direction === 'in'
+                  ? '调用桥接方法 (REQ)'
+                  : '接收桥接响应 (RES)'
+            }
           >
             {entry.direction === 'in' ? (
               <ArrowDownLeft className="w-3 h-3 stroke-[2.5]" />
             ) : (
               <ArrowUpRight className="w-3 h-3 stroke-[2.5]" />
             )}
-            <span>{entry.direction === 'in' ? 'REQ' : 'RES'}</span>
+            <span>
+              {entry.source === 'ws'
+                ? entry.direction === 'in'
+                  ? 'PUSH'
+                  : 'SEND'
+                : entry.direction === 'in'
+                  ? 'REQ'
+                  : 'RES'}
+            </span>
           </span>
         )}
 
@@ -720,6 +737,12 @@ export function LogPanel() {
         </div>
       </div>
 
+      {filter === 'ws' ? (
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <WsDashboard logs={logs} />
+        </div>
+      ) : (
+        <>
       {/* 搜索过滤输入框 */}
       <div className="px-3 py-1.5 border-b border-slate-100 bg-white flex items-center gap-2">
         <div className="relative flex-1">
@@ -761,6 +784,8 @@ export function LogPanel() {
           filtered.map((entry) => <LogRow key={entry.id} entry={entry} />)
         )}
       </div>
+        </>
+      )}
     </div>
   )
 }

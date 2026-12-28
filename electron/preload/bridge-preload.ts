@@ -1,10 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { webviewBridgeSdk, webviewPolyfills } from '../../src/bridge/sdk'
+import { installWebviewBridge } from '../../src/bridge/sdk'
 
 /**
  * WebView preload：必须在 H5 任意脚本之前挂上桥。
- * 若等到 dom-ready 再 executeJavaScript，线上 H5 已走 axios，
- * secretKey 为空 → HMAC 失败 → 美股接口 code 50。
+ * 直接以原生 JS 函数挂载（不走 eval），避免页面 CSP 未开 'unsafe-eval' 时注入失败导致
+ * H5 回落到 axios 并被 connect-src CSP 拦截。
  */
 const flutterWebView = {
   postMessage: (message: string) => {
@@ -19,7 +19,7 @@ try {
   }
   w.FlutterWebView = flutterWebView
   w.__QQLINK_WEBVIEW__ = true
-  ;(0, eval)(`${webviewPolyfills}\n${webviewBridgeSdk}`)
+  installWebviewBridge()
 } catch (err) {
   console.warn('[bridge-preload] 主世界注入失败，尝试 contextBridge:', err)
 }

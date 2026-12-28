@@ -111,9 +111,14 @@ function checkAuthError(status: number, data: unknown): string | null {
         ))
     if (isNetworkError) return null
 
-    // 常见 Token 错误码 (1001: 未登录/Token错误, 1004: Token过期, 401: Unauthorized)
-    // 注意：不再把 -1 无条件当作 token 错误，-1 多为网络/代理失败。
-    if (codeNum === 1001 || codeNum === 1004 || codeNum === 401) {
+    // 明确排除业务“记录不存在”类错误（OpenIM /im/* 接口 errCode 1004 为 RecordNotFoundError，不是登录过期）
+    if (/record.*not.*found|not.*found/i.test(errMsg)) {
+      return null
+    }
+
+    // 常见 Token 错误码 (1001: 未登录/Token错误, 401: Unauthorized)
+    // 注意：不再把 -1（多为网络/代理失败）或 1004（IM 的 RecordNotFoundError）无条件当作 token 错误。
+    if (codeNum === 1001 || codeNum === 401) {
       return errMsg || `Token 错误/已过期 (错误码: ${errCode})`
     }
 
@@ -203,31 +208,63 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
   /** 带来源/级别/方向的日志（WS 行情标签需要） */
   const addLog = deps.onLog ?? (() => {})
 
-  /** WS 推送：写入调试日志（WS 行情标签），并交给连接器 / 页面做状态同步 */
+  /** WS 日志节流器：按 kind:action:channel:instId 折叠高频推送，避免每秒刷屏 */
+  const wsLogThrottle = new Map<string, { lastAt: number; count: number }>()
+  const WS_LOG_THROTTLE_MS = 3000
+
+  /** WS 推送：实时转发给 H5，并按 3s 窗口节流输出可读摘要到「WS 行情」标签 */
   const handleWsMessage = (event: WsMessageEvent) => {
     const msg = event?.data
+    // 1. 始终第一时间转发给 H5，保证业务数据实时性不受日志节流影响
+    if (msg !== undefined) {
+      if (event.kind === 'private') {
+        void bridge.callHandler('onStockListener', [msg])
+      } else {
+        void bridge.callHandler('kbPublicMessage', [msg])
+      }
+    }
+
     const isAck = !!msg && typeof msg === 'object' && 'event' in (msg as Record<string, unknown>)
-    const ack = msg as { event?: string; code?: string; msg?: string } | undefined
     if (isAck) {
+      const ack = msg as { event?: string; code?: string; msg?: string; arg?: { channel?: string; instId?: string } }
       const ok = ack?.code === '0'
+      const target = [ack?.arg?.channel, ack?.arg?.instId].filter(Boolean).join('/')
       addLog({
         source: 'ws',
         level: ok ? 'info' : 'warn',
         direction: 'in',
-        action: `${event.kind}:${ack?.event}`,
-        message: `← 订阅回执 ${ack?.event} code=${ack?.code}${ack?.msg ? ` msg=${ack.msg}` : ''}`,
+        action: `${event.kind}:${ack?.event ?? 'ack'}`,
+        message: `订阅回执 ${target || ack?.event || ''} · code=${ack?.code}${ack?.msg ? ` · ${ack.msg}` : ''}`.trim(),
         detail: msg
       })
-    } else {
-      addLog({
-        source: 'ws',
-        level: 'log',
-        direction: 'in',
-        action: `${event.kind}:action`,
-        message: `← 行情推送 ${describeAction(msg)}`,
-        detail: msg
-      })
+      return
     }
+
+    const obj = (msg && typeof msg === 'object' ? msg : {}) as {
+      action?: string
+      channel?: string
+      arg?: { instId?: string; channel?: string }
+    }
+    const channel = obj.channel ?? obj.arg?.channel ?? 'action'
+    const instId = obj.arg?.instId ?? ''
+    const key = `${event.kind}:${obj.action ?? ''}:${channel}:${instId}`
+    const now = Date.now()
+    const bucket = wsLogThrottle.get(key)
+    if (bucket && now - bucket.lastAt < WS_LOG_THROTTLE_MS) {
+      bucket.count += 1
+      return
+    }
+    const repeat = bucket ? bucket.count + 1 : 1
+    wsLogThrottle.set(key, { lastAt: now, count: 0 })
+
+    addLog({
+      source: 'ws',
+      level: 'log',
+      direction: 'in',
+      action: `${event.kind}:${channel}`,
+      message: `${describeAction(msg)}${repeat > 1 ? ` (×${repeat})` : ''}`,
+      detail: msg
+    })
   }
 
   const handleWsStatus = (status: WsStatusEvent) => {
@@ -248,7 +285,7 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
     })
   }
 
-  /** 行情 action 消息的一行摘要：action / instId / 关键字段 */
+  /** 行情/私有 WS 消息的一行可读摘要（完整 JSON 仍在 detail 中点详情查看） */
   const describeAction = (msg: unknown): string => {
     if (!msg || typeof msg !== 'object') return String(msg)
     const obj = msg as {
@@ -257,10 +294,46 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
       arg?: { instId?: string; channel?: string }
       data?: unknown
     }
-    const parts = [obj.action, obj.channel ?? obj.arg?.channel, obj.arg?.instId].filter(Boolean)
-    const data = obj.data
-    const first = Array.isArray(data) ? data[0] : data
-    return `${parts.join(' / ')} ${first && typeof first === 'object' ? JSON.stringify(first).slice(0, 120) : ''}`.trim()
+    const channel = obj.channel ?? obj.arg?.channel ?? ''
+    const instId = obj.arg?.instId ?? ''
+    const act = obj.action === 'snapshot' ? '快照' : obj.action === 'update' ? '更新' : obj.action ?? ''
+    const list = Array.isArray(obj.data) ? obj.data : obj.data ? [obj.data] : []
+    const first = list[0] && typeof list[0] === 'object' ? (list[0] as Record<string, unknown>) : null
+
+    if (channel === 'account' && first) {
+      const parts = [
+        first.balance !== undefined ? `balance=${first.balance}` : '',
+        first.available !== undefined ? `available=${first.available}` : '',
+        first.cash !== undefined ? `cash=${first.cash}` : ''
+      ].filter(Boolean)
+      return `账户${act} · ${parts.join(' · ') || '已同步'}`
+    }
+
+    if (channel === 'positions') {
+      const syms = list
+        .slice(0, 4)
+        .map((it) => (it && typeof it === 'object' ? String((it as Record<string, unknown>).symbol ?? (it as Record<string, unknown>).instId ?? '') : ''))
+        .filter(Boolean)
+      const suffix = syms.length ? ` (${syms.join(', ')}${list.length > 4 ? '...' : ''})` : ''
+      return `持仓${act} · ${list.length} 条${suffix}`
+    }
+
+    if (channel === 'orders') {
+      return `委托${act} · ${list.length} 条`
+    }
+
+    if (channel === 'ticker' && first) {
+      const sym = String(first.symbol ?? instId ?? '')
+      const parts = [
+        first.lastPrice !== undefined ? `last=${first.lastPrice}` : '',
+        first.bidPrice !== undefined ? `bid=${first.bidPrice}` : '',
+        first.askPrice !== undefined ? `ask=${first.askPrice}` : ''
+      ].filter(Boolean)
+      return `行情 ${sym} · ${parts.join(' · ')}`.trim()
+    }
+
+    const head = [channel, instId, act].filter(Boolean).join(' ')
+    return `${head || 'WS 推送'}${list.length > 1 ? ` · ${list.length} 条` : ''}`
   }
 
   const mock = (name: string, handler?: (data: unknown) => unknown) => {
@@ -338,28 +411,39 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
     }
   })
 
-  // 上传图片（打开文件选择，三步走直传后返回可访问 URL）
+  // 上传图片（打开文件选择，真实直传后返回可访问 URL；失败/取消对齐原生返回 data: ''）
   bridge.registerHandler('uploadImage', async (data) => {
     const path = await window.bridge.selectFile(['png', 'jpg', 'jpeg', 'gif', 'webp'])
     if (!path) {
       log(`[uploadImage] cancelled`, data)
       return { action: 'uploadImage', msg: 'cancelled', data: '' }
     }
-    const { url } = await window.bridge.uploadFile({ filePath: path })
-    log(`[uploadImage] ${url}`, data)
-    return { action: 'uploadImage', msg: '', data: url }
+    try {
+      const { url } = await window.bridge.uploadFile({ filePath: path })
+      log(`[uploadImage] ${url}`, data)
+      return { action: 'uploadImage', msg: '', data: url }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      log(`[uploadImage] 上传失败: ${msg}`, data)
+      return { action: 'uploadImage', msg, data: '' }
+    }
   })
 
-  // 选择图片上传（与 uploadImage 一致：选文件后三步走直传，返回可访问 URL）
+  // 选择图片上传（与原生一致：成功返回纯 URL 字符串，取消返回 ''，失败抛出错误）
   bridge.registerHandler('selectImage', async (data) => {
     const path = await window.bridge.selectFile(['png', 'jpg', 'jpeg', 'gif', 'webp'])
     if (!path) {
       log(`[selectImage] cancelled`, data)
       return ''
     }
-    const { url } = await window.bridge.uploadFile({ filePath: path })
-    log(`[selectImage] ${url}`, data)
-    return url
+    try {
+      const { url } = await window.bridge.uploadFile({ filePath: path })
+      log(`[selectImage] ${url}`, data)
+      return url
+    } catch (err) {
+      log('[selectImage] 上传失败', err)
+      throw err
+    }
   })
 
   // 选择文件
@@ -517,6 +601,11 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
       const u = new URL(current)
       const locale = u.pathname.match(/^\/([^/]+)\//)?.[1] || 'zh-hans'
       const next = new URL(`/${locale}${path.startsWith('/') ? path : `/${path}`}`, u.origin)
+      if (u.searchParams.has('channel')) {
+        next.searchParams.set('channel', u.searchParams.get('channel') || 'qqlink')
+      } else {
+        next.searchParams.set('channel', 'qqlink')
+      }
       if (u.searchParams.has('safeArea')) {
         next.searchParams.set('safeArea', u.searchParams.get('safeArea') || '0')
       }
@@ -540,7 +629,29 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
     return navigateH5Path('/financial/usStocks')
   })
   mock('toQuickCash')
-  mock('startWs')
+  bridge.registerHandler('startWs', async () => {
+    const startPayload = {
+      op: 'subscribe',
+      wsType: 'private',
+      args: [
+        { instType: 'US-STOCKS', channel: 'positions', instId: 'default', extHours: false },
+        { instType: 'US-STOCKS', channel: 'orders', instId: 'default', extHours: false },
+        { instType: 'US-STOCKS', channel: 'account', instId: 'default', extHours: false }
+      ]
+    }
+    const text = JSON.stringify(startPayload)
+    log('[startWs] 启动美股私有 WS 并订阅 positions/orders/account')
+    addLog({
+      source: 'ws',
+      level: 'info',
+      direction: 'out',
+      action: 'h5:startWs',
+      message: '→ 启动私有 WS（positions/orders/account）',
+      detail: startPayload
+    })
+    const res = await window.bridge?.sendUsStockWs?.({ kind: 'private', text })
+    return res ?? { success: false, msg: 'sendUsStockWs 不可用' }
+  })
   mock('toVipAddress')
   mock('toCallCharges')
   mock('toContractEscrow')
@@ -631,8 +742,15 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
 
     const authErr = checkAuthError(res?.status, res?.data)
     if (authErr) {
-      log(`[proxy] 接口返回鉴权异常，强制退回登录: ${authErr}`, res?.data)
-      deps.onAuthExpired?.(authErr)
+      let shortPath = finalUrl
+      try {
+        const u = new URL(finalUrl)
+        shortPath = `${u.host}${u.pathname}`
+      } catch {
+        // 忽略
+      }
+      log(`[proxy] 接口返回鉴权异常（已保留登录态，不自动退出）: ${authErr} [${shortPath}]`, res?.data)
+      deps.onAuthExpired?.(`${authErr} (${shortPath})`)
     }
 
     log(`[proxy] ← ${finalMethod} ${finalUrl} [HTTP ${status}]`, res?.data)
@@ -778,31 +896,26 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
         : rawPayload
     const text = typeof payload === 'string' ? payload : JSON.stringify(payload ?? {})
     const wsType = (payload && typeof payload === 'object' && (payload as any).wsType) || undefined
-    ;(window as any).__USSTOCK_WS__?.send(text, wsType)
-    log(`[usStockPublic] -> 美股行情 WS`, payload)
+    const res = await window.bridge?.sendUsStockWs?.({ kind: wsType, text })
+    const args =
+      payload && typeof payload === 'object' && Array.isArray((payload as any).args)
+        ? ((payload as any).args as Array<{ instId?: string; channel?: string }>)
+        : []
+    const op = (payload && typeof payload === 'object' && (payload as any).op) || 'subscribe'
+    const syms = Array.from(new Set(args.map((a) => a?.instId).filter(Boolean)))
+    const summary = syms.length
+      ? `${op} ${syms.length} 个标的 (${syms.slice(0, 6).join(', ')}${syms.length > 6 ? '...' : ''})`
+      : `${op} ${text.slice(0, 120)}`
+    log(`[usStockPublic] -> 美股行情 WS`, { payload, res })
     addLog({
       source: 'ws',
       level: 'info',
       direction: 'out',
-      action: 'h5:usStockPublic',
-      message: `→ H5 下发订阅: ${text.slice(0, 300)}`,
-      detail: payload
+      action: `${wsType || 'public'}:${op}`,
+      message: summary,
+      detail: { payload, result: res }
     })
-
-    deps.logWire?.({
-      action: 'usStockPublic',
-      message: `美股订阅指令下发: ${text}`,
-      level: 'info',
-      detail: payload,
-      wire: {
-        channel: 'usStockWs',
-        action: 'usStockPublic',
-        status: 200,
-        request: { body: payload },
-        response: { data: { success: true } }
-      }
-    })
-    return true
+    return res ?? { success: false, msg: 'sendUsStockWs 不可用' }
   })
 
   // 获取公钥
@@ -828,4 +941,133 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
       })
     }
   })
+
+  // ===== 对齐原生 ModuleWebViewJsBridge.kt 补齐的内部桥接方法 =====
+
+  // 页面容器控制
+  bridge.registerHandler('close', async (data) => {
+    log('[close] 桌面调试环境已拦截页面关闭请求', data)
+    return true
+  })
+
+  bridge.registerHandler('minimize', async (data) => {
+    log('[minimize] 模拟最小化页面', data)
+    return { status: 'minimized' }
+  })
+
+  let backGestureLocked = false
+  bridge.registerHandler('setBackGestureLock', async (data) => {
+    if (typeof data === 'boolean') {
+      backGestureLocked = data
+    } else if (data && typeof data === 'object') {
+      const obj = data as Record<string, unknown>
+      backGestureLocked = Boolean(obj.enable ?? obj.enabled ?? obj.lock ?? true)
+    } else {
+      backGestureLocked = true
+    }
+    log(`[setBackGestureLock] enabled=${backGestureLocked}`, data)
+    return { enabled: backGestureLocked }
+  })
+
+  // 剪贴板读取（真实读取系统剪贴板）
+  const readClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      log(`[clipboard] 读取剪贴板 (${text.length} 字符)`)
+      return text
+    } catch (err) {
+      log('[clipboard] 读取剪贴板失败', err)
+      return ''
+    }
+  }
+  bridge.registerHandler('getClipboardText', readClipboard)
+  bridge.registerHandler('readClipboardText', readClipboard)
+  bridge.registerHandler('paste', readClipboard)
+
+  // 清理缓存（真实清理 webview 缓存数据）
+  const clearCache = async () => {
+    const wv = getWebview()
+    try {
+      await wv?.executeJavaScript('try{localStorage.clear();sessionStorage.clear();}catch(e){}')
+      log('[clearWebViewCache] 已清理页面 localStorage/sessionStorage')
+      return true
+    } catch (err) {
+      log('[clearWebViewCache] 清理失败', err)
+      return false
+    }
+  }
+  bridge.registerHandler('clearWebViewCache', clearCache)
+  bridge.registerHandler('clearCache', clearCache)
+
+  // UI 提示 / Loading（记录日志并返回 true）
+  const handleToast = async (data: unknown) => {
+    log('[toast]', data)
+    return true
+  }
+  bridge.registerHandler('showToast', handleToast)
+  bridge.registerHandler('toast', handleToast)
+
+  bridge.registerHandler('showStatus', async (data) => {
+    log('[showStatus]', data)
+    return true
+  })
+
+  const handleHideLoading = async (data: unknown) => {
+    log('[hideLoading]', data)
+    return true
+  }
+  bridge.registerHandler('dissStatus', handleHideLoading)
+  bridge.registerHandler('hideLoading', handleHideLoading)
+
+  // 业务跳转 / 活动 / 邀请 / 群组 / 分享
+  bridge.registerHandler('toActivityCenter', async () => {
+    return navigateH5Path('/module/event')
+  })
+
+  bridge.registerHandler('toAgentCenter', async () => {
+    const url = 'https://agentcenter.qlyngo.com'
+    log(`[toAgentCenter] -> ${url}`)
+    getWebview()?.loadURL(url)
+    return true
+  })
+
+  mock('toUsStockAccount')
+  mock('openCardHolderForm')
+  mock('file')
+
+  bridge.registerHandler('getGroupStatus', async (data) => {
+    log('[getGroupStatus] (mock)', data)
+    return { joined: false, status: 0 }
+  })
+  mock('openGroupJoinPage')
+
+  bridge.registerHandler('sharePoster', async (data) => {
+    log('[sharePoster] (mock)', data)
+    return { status: 'success' }
+  })
+
+  bridge.registerHandler('share', async (data) => {
+    log('[share] (mock)', data)
+    return { status: 'success' }
+  })
+
+  // 常用别名对齐（ModuleWebViewJsBridge.kt）
+  const bankCardHandler = async (data: unknown) => {
+    log('[mock] toBankCard (alias)', data)
+  }
+  for (const alias of ['toUCard', 'toUcard', 'toBank', 'openBankCard', 'button_35']) {
+    bridge.registerHandler(alias, bankCardHandler)
+  }
+
+  const usStocksHandler = async () => navigateH5Path('/financial/usStocks')
+  for (const alias of ['toUSStock', 'toUsStock', 'button_43', 'service_43']) {
+    bridge.registerHandler(alias, usStocksHandler)
+  }
+
+  const usStockAccountHandler = async (data: unknown) => {
+    log('[mock] toUsStockAccount (alias)', data)
+  }
+  for (const alias of ['toUSStockAccount', 'goKbUsStockAccount', 'button_39', 'service_39']) {
+    bridge.registerHandler(alias, usStockAccountHandler)
+  }
 }

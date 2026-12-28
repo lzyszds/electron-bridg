@@ -158,7 +158,9 @@ export class JsBridge {
     // webview 正在加载/刷新时 executeJavaScript 会抛「must be attached ... dom-ready」，
     // 以前没接住就成了未捕获异常，回包直接丢失。这里吞掉即可：H5 会在 ready 后重发请求。
     try {
-      const result = this.executor(`WebViewJSBridge.onMessageReceived("${encodeString}")`)
+      const result = this.executor(
+        `if (window.WebViewJSBridge && typeof window.WebViewJSBridge.onMessageReceived === 'function') { window.WebViewJSBridge.onMessageReceived("${encodeString}"); }`
+      )
       if (result && typeof (result as Promise<unknown>).catch === 'function') {
         void (result as Promise<unknown>).catch(() => {})
       }

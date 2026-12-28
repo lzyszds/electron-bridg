@@ -20,7 +20,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'electron/preload/index.ts'),
-          'bridge-preload': resolve(__dirname, 'electron/preload/bridge-preload.ts')
+          'bridge-preload': resolve(__dirname, 'electron/preload/bridge-preload.ts'),
+          'eco-bridge-preload': resolve(__dirname, 'electron/preload/eco-bridge-preload.ts')
         },
         output: {
           format: 'cjs',

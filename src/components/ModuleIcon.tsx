@@ -26,6 +26,10 @@ import {
   Terminal,
   Lock,
   KeyRound,
+  UserPlus,
+  Users,
+  Video,
+  Share2,
   LucideIcon
 } from 'lucide-react'
 
@@ -48,28 +52,42 @@ const MODULE_ICON_MAP: Record<string, LucideIcon> = {
   'asset-tokenTransfer': ArrowRightLeft,
   'asset-uCard': CreditCard,
   'asset-bankCard': CreditCard,
+  'module-ucard': CreditCard,
 
   // 核心业务
   'module-vip': Crown,
+  'module-vip-v2': Crown,
   'module-vip-modifyTag': Sparkles,
+  'module-securityAudit': ShieldCheck,
+  'module-reserveFund': FileText,
   'business-chat': MessageSquare,
   'business-discovery': Compass,
   'business-safeCenter': ShieldCheck,
   'business-serviceCenter': HelpCircle,
   'business-whitePaper': FileText,
 
-  // 活动靓号
+  // 分享落地页
+  'share-user': UserPlus,
+  'share-group': Users,
+  'share-meeting': Video,
+  'share-moment': Share2,
+
+  // 活动与邀请
+  'activity-agentCenter': Sparkles,
   'activity-vipNumber': Crown,
   'activity-redPacket': Gift,
   'activity-invite': Sparkles,
   'activity-lottery': Gift,
 
-  // 支持调试
+  // 支持与申诉
   'dev-testPage': Bug,
   'dev-bridgeDebug': Wrench,
   'dev-vConsole': Terminal,
+  'support-feedback': MessageSquare,
   'support-tradepwd-appeal': Lock,
-  'support-iForget': KeyRound
+  'support-tradepwd-appeal-v2': Lock,
+  'support-iForget': KeyRound,
+  'support-iForget-v2': KeyRound
 }
 
 // 分类兜底图标
@@ -77,6 +95,7 @@ const CATEGORY_ICON_MAP: Record<string, LucideIcon> = {
   financial: TrendingUp,
   asset: Wallet,
   business: Layers,
+  share: Share2,
   activity: Sparkles,
   dev: Wrench
 }
