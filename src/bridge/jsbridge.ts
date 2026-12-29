@@ -2,7 +2,15 @@ import type { WebviewTag } from 'electron'
 
 export type JsBridgeExecutor = (script: string) => Promise<unknown>
 
-export type JsBridgeHandler = (data: unknown) => Promise<unknown> | unknown
+export interface JsBridgeHandlerMeta {
+  id: number
+  callId: string
+}
+
+export type JsBridgeHandler = (
+  data: unknown,
+  meta?: JsBridgeHandlerMeta
+) => Promise<unknown> | unknown
 
 export interface JsBridgeMessage {
   action: string
@@ -14,6 +22,8 @@ export interface JsBridgeMessage {
 }
 
 export interface JsBridgeEvent {
+  /** 关联同一次 request/response 的唯一 ID */
+  callId: string
   /** request | response */
   kind: 'request' | 'response'
   /** H5 -> Native (in) 或 Native -> H5 (out) */
@@ -107,6 +117,7 @@ export class JsBridge {
     })
 
     this.onEvent?.({
+      callId: `jsbridge:out:${message.id}`,
       kind: 'request',
       direction: 'out',
       action: handlerName,
@@ -132,6 +143,7 @@ export class JsBridge {
 
     if (message.type === 'request') {
       this.onEvent?.({
+        callId: `jsbridge:in:${message.id}`,
         kind: 'request',
         direction: 'in',
         action: message.action,
@@ -142,6 +154,7 @@ export class JsBridge {
     }
     if (message.type === 'response') {
       this.onEvent?.({
+        callId: `jsbridge:out:${message.id}`,
         kind: 'response',
         direction: 'in',
         action: message.action,
@@ -184,12 +197,13 @@ export class JsBridge {
   private async senderCall(message: JsBridgeMessage): Promise<void> {
     const handlerName = message.action
     const handler = this.handlers.get(handlerName)
+    const callId = `jsbridge:in:${message.id}`
 
     let response: JsBridgeMessage
 
     if (handler) {
       try {
-        const data = await handler(message.data)
+        const data = await handler(message.data, { id: message.id, callId })
         response = {
           action: handlerName,
           ...(data !== undefined ? { data } : {}),
@@ -220,6 +234,7 @@ export class JsBridge {
     }
 
     this.onEvent?.({
+      callId,
       kind: 'response',
       direction: 'out',
       action: handlerName,

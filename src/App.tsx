@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { WebviewTag } from 'electron'
 import { useBridgeStore } from './store/useBridgeStore'
 import { defaultBridgeConfig } from './bridge/types'
-import { useLogStore } from './store/useLogStore'
+import { useLogStore, extractBizError } from './store/useLogStore'
 import { getDeviceProfile, DEVICE_PROFILES } from './bridge/device-profiles'
 import { JsBridge, type JsBridgeEvent } from './bridge/jsbridge'
 import { registerHandlers } from './bridge/handlers'
@@ -100,6 +100,7 @@ function App() {
   const initialWebviewUrlRef = useRef<string>('')
   const bridgeRef = useRef<JsBridge | null>(null)
   const ecoBridgeRef = useRef<EcoOpenSdkBridge | null>(null)
+  const bridgeCallStartRef = useRef<Map<string, number>>(new Map())
   const preloadPathRef = useRef<string>('')
   const [preloadPath, setPreloadPath] = useState('')
   const [ecoPreloadPath, setEcoPreloadPath] = useState('')
@@ -195,6 +196,7 @@ function App() {
 
   const bridgeConfig = useBridgeStore()
   const addLog = useLogStore((s) => s.addLog)
+  const updateLogByCallId = useLogStore((s) => s.updateLogByCallId)
 
   const applyTouchEmulation = useCallback(
     async (enabled: boolean, silent: boolean = false) => {
@@ -1025,9 +1027,17 @@ function App() {
    * 页面一刷新，H5 里的 WebViewJSBridge 实例就没了，宿主这边必须把「已就绪」清掉、
    * 重新注入 SDK，否则会出现「页面刷出来了但桥接没建立」的情况。
    */
+  const lastReloadAtRef = useRef<number>(0)
   const reloadWebview = useCallback(() => {
+    const now = Date.now()
+    if (now - lastReloadAtRef.current < 350) return
+    lastReloadAtRef.current = now
     setBridgeReady(false)
-    webviewRef.current?.reload()
+    try {
+      webviewRef.current?.reload()
+    } catch {
+      // 忽略未就绪
+    }
   }, [])
 
   const handleRefresh = () => reloadWebview()
@@ -1087,12 +1097,45 @@ function App() {
             setEcoVerifyRequest({ ...opts, email })
           }),
         onEvent: (event: EcoBridgeEvent) => {
+          const callId = event.callId
+          if (event.kind === 'request' && callId) {
+            bridgeCallStartRef.current.set(callId, Date.now())
+            addLog({
+              callId,
+              source: 'bridge',
+              level: 'info',
+              action: event.action,
+              message: event.action,
+              direction: event.direction,
+              status: 'pending',
+              requestData: event.data
+            })
+            return
+          }
+          if (event.kind === 'response' && callId) {
+            const startedAt = bridgeCallStartRef.current.get(callId)
+            bridgeCallStartRef.current.delete(callId)
+            const durationMs = startedAt ? Date.now() - startedAt : undefined
+            const bizError = extractBizError(event.data)
+            const ok = event.resolved !== false
+            const updated = updateLogByCallId(callId, {
+              status: ok ? 'success' : 'error',
+              level: !ok ? 'error' : bizError ? 'warn' : 'info',
+              durationMs,
+              responseData: event.data,
+              bizError
+            })
+            if (updated) return
+          }
           addLog({
             source: 'bridge',
-            level: 'info',
+            level: event.resolved === false ? 'error' : 'info',
+            action: event.action,
             message: event.action,
             detail: event.data,
-            direction: event.direction
+            direction: event.direction,
+            status: event.resolved === false ? 'error' : 'success',
+            responseData: event.data
           })
         },
         onReady: () => {
@@ -1118,17 +1161,60 @@ function App() {
     const bridge = new JsBridge({
       executor: (script: string) => wv.executeJavaScript(script),
       onEvent: (event: JsBridgeEvent) => {
-        // 高频 WS 推送回调已在「WS 行情」标签中节流摘要展示，不再重复刷满「桥接 (H5)」
+        // 高频 WS 推送回调已在「WS 行情」标签中节流摘要展示，不再重复刷满「桥接调用」
         if (event.action === 'onStockListener' || event.action === 'kbPublicMessage') {
           return
         }
-        addLog({
-          source: 'bridge',
-          level: 'info',
-          message: `${event.action}`,
-          detail: event.data,
-          direction: event.direction
+        const callId = event.callId
+        if (event.kind === 'request') {
+          bridgeCallStartRef.current.set(callId, Date.now())
+          let summary = event.action
+          if (event.action === 'proxy' && event.data && typeof event.data === 'object') {
+            const raw = event.data as Record<string, unknown>
+            const inner = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<string, unknown>
+            const m = typeof inner.method === 'string' ? inner.method.toUpperCase() : 'POST'
+            const u = typeof inner.url === 'string' ? inner.url : ''
+            if (u) summary = `${m} ${u}`
+          }
+          addLog({
+            callId,
+            source: 'bridge',
+            level: 'info',
+            action: event.action,
+            message: summary,
+            direction: event.direction,
+            status: 'pending',
+            requestData: event.data
+          })
+          return
+        }
+
+        const startedAt = bridgeCallStartRef.current.get(callId)
+        bridgeCallStartRef.current.delete(callId)
+        const durationMs = startedAt ? Date.now() - startedAt : undefined
+        const rejected = Boolean(event.message?.rejected)
+        const bizError = extractBizError(event.data)
+        const updated = updateLogByCallId(callId, {
+          status: rejected ? 'error' : 'success',
+          level: rejected ? 'error' : bizError ? 'warn' : 'info',
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          responseData: event.data,
+          bizError
         })
+        if (!updated) {
+          addLog({
+            callId,
+            source: 'bridge',
+            level: rejected ? 'error' : bizError ? 'warn' : 'info',
+            action: event.action,
+            message: event.action,
+            direction: event.direction,
+            status: rejected ? 'error' : 'success',
+            durationMs,
+            responseData: event.data,
+            bizError
+          })
+        }
       },
       onReady: () => {
         setBridgeReady(true)
@@ -1152,6 +1238,41 @@ function App() {
       log: (message, detail) =>
         addLog({ source: 'system', level: 'system', message, detail }),
       onLog: addLog,
+      attachWire: (callId, entry) => {
+        const bizError = extractBizError(entry.wire?.response?.data)
+        const httpStatus = entry.wire?.response?.status ?? entry.wire?.status ?? 200
+        const level =
+          httpStatus >= 500
+            ? 'error'
+            : httpStatus >= 400 || bizError
+              ? 'warn'
+              : entry.level || 'info'
+        if (callId) {
+          const updated = updateLogByCallId(callId, {
+            action: entry.action,
+            message: entry.message,
+            level,
+            durationMs: entry.wire.durationMs,
+            responseData: entry.wire.response?.data,
+            bizError,
+            wire: entry.wire
+          })
+          if (updated) return
+        }
+        addLog({
+          callId,
+          source: 'electron',
+          level,
+          action: entry.action,
+          message: entry.message,
+          status: httpStatus >= 400 ? 'error' : 'success',
+          durationMs: entry.wire.durationMs,
+          requestData: entry.wire.request?.rawBody ?? entry.wire.request?.body,
+          responseData: entry.wire.response?.data,
+          bizError,
+          wire: entry.wire
+        })
+      },
       logWire: (entry) =>
         addLog({
           source: 'electron',
@@ -1165,7 +1286,7 @@ function App() {
     })
 
     bridgeRef.current = bridge
-  }, [pageState, bridgeMode, activePreloadPath, locale, addLog, handleAuthExpired])
+  }, [pageState, bridgeMode, activePreloadPath, locale, addLog, updateLogByCallId, handleAuthExpired])
 
   // ===== 监听 webview 事件 =====
   useEffect(() => {
@@ -1174,7 +1295,40 @@ function App() {
     const wv = webviewRef.current
     if (!wv) return
 
+    // 记录最近经由 preload console-hook 上报的日志，避免和 Electron 原生 console-message 重复
+    const recentHookedConsole: Array<{ ts: number; level: string }> = []
+
     const onIpcMessage = (event: Electron.IpcMessageEvent) => {
+      if (event.channel === 'console-log') {
+        try {
+          const parsed = JSON.parse(String(event.args[0] || '{}')) as {
+            level?: 'debug' | 'log' | 'info' | 'warn' | 'error'
+            text?: string
+            args?: unknown[]
+            hasObject?: boolean
+          }
+          const level = parsed.level || 'log'
+          const now = Date.now()
+          recentHookedConsole.push({ ts: now, level })
+          if (recentHookedConsole.length > 30) recentHookedConsole.shift()
+          const args = Array.isArray(parsed.args) ? parsed.args : []
+          const detail =
+            parsed.hasObject || args.length > 1
+              ? args.length === 1
+                ? args[0]
+                : args
+              : undefined
+          addLog({
+            source: 'console',
+            level,
+            message: parsed.text ?? '',
+            detail
+          })
+        } catch {
+          // 忽略解析异常
+        }
+        return
+      }
       if (bridgeMode === 'eco') {
         if (event.channel === 'eco-bridge-message' && ecoBridgeRef.current) {
           void ecoBridgeRef.current.onMessageReceived(event.args[0] as string)
@@ -1205,6 +1359,17 @@ function App() {
     const onConsoleMessage = (e: Electron.ConsoleMessageEvent) => {
       const levelMap = ['debug', 'log', 'warn', 'error'] as const
       const level = levelMap[e.level] ?? 'log'
+      // 若 preload 的 console-hook 刚刚已经上报了同级别日志（200ms 内），跳过原生重复（保留未捕获异常/CSP 等原生报错）
+      const now = Date.now()
+      const idx = recentHookedConsole.findIndex(
+        (item) =>
+          now - item.ts < 200 &&
+          (item.level === level || (level === 'log' && item.level === 'info'))
+      )
+      if (idx !== -1) {
+        recentHookedConsole.splice(idx, 1)
+        return
+      }
       consoleBuffer.push({ level, message: e.message || '' })
       // 成批时等 100ms 合并写入；缓冲超过 50 条立刻冲刷，避免刷屏场景下排队
       if (consoleBuffer.length >= 50) {
@@ -1216,6 +1381,8 @@ function App() {
     }
 
     const onDidStartLoading = () => {
+      // 页面开始刷新/跳转时立刻停掉旧的注入轮询，避免在页面销毁阶段并发调用 executeJavaScript 触发 DevTools 崩溃
+      stopInject()
       // 记录每次开始加载的来源 URL，出现「返回要点两次」时可直接看出是否重复加载
       try {
         const target = wv.getURL?.() || ''
@@ -1227,6 +1394,19 @@ function App() {
       // 任何一次加载（刷新/跳转/H5 自身 location 变化）都会销毁页面里的桥，
       // 统一在这里复位，等 H5 重新发 ready 再置回已就绪
       setBridgeReady(false)
+    }
+
+    const onRenderProcessGone = (e: Event) => {
+      stopInject()
+      setIsLoading(false)
+      setBridgeReady(false)
+      const details = (e as unknown as { details?: { reason?: string; exitCode?: number } }).details
+      addLog({
+        source: 'system',
+        level: 'error',
+        message: `H5 页面进程异常退出 (${details?.reason || 'crashed'})，点击刷新按钮即可恢复`,
+        detail: details
+      })
     }
 
     const syncUrlFromWebview = () => {
@@ -1383,6 +1563,7 @@ function App() {
     wv.addEventListener('did-navigate', onDidNavigate)
     wv.addEventListener('did-navigate-in-page', onDidNavigate)
     wv.addEventListener('dom-ready', onDomReady)
+    wv.addEventListener('render-process-gone', onRenderProcessGone)
 
     return () => {
       if (injectTimer) clearInterval(injectTimer)
@@ -1394,6 +1575,7 @@ function App() {
       wv.removeEventListener('did-navigate', onDidNavigate)
       wv.removeEventListener('did-navigate-in-page', onDidNavigate)
       wv.removeEventListener('dom-ready', onDomReady)
+      wv.removeEventListener('render-process-gone', onRenderProcessGone)
     }
   }, [pageState, bridgeMode, activePreloadPath, addLog])
 

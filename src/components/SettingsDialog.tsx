@@ -104,9 +104,12 @@ export function SettingsDialog({ open, onClose, onSaved }: SettingsDialogProps) 
         envDomains: {
           ...(cfg.envDomains || {}),
           [activeMode]: {
+            ...(cfg.envDomains?.[activeMode] || {}),
             h5BaseUrl: newBase,
             walletUrl: cfg.walletUrl,
-            apiBaseUrl: cfg.apiBaseUrl
+            apiBaseUrl: cfg.apiBaseUrl,
+            turnstileSiteKey: cfg.turnstileSiteKey,
+            turnstilePageUrl: cfg.turnstilePageUrl
           }
         }
       })

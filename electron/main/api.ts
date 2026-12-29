@@ -93,12 +93,9 @@ requestSkipToken.interceptors.request.use((config: InternalAxiosRequestConfig) =
     config.httpAgent = agent
   }
 
-  // 打印请求日志
-  const sanitized = config.data && typeof config.data === 'object'
-    ? { ...config.data, password: config.data.password ? '******' : undefined }
-    : config.data
+  // 打印完整请求日志（本地开发调试工具，不做敏感信息脱敏）
   console.log(`[API Request] POST ${config.baseURL}${config.url}`)
-  console.log(`[API Request Data]`, JSON.stringify(sanitized))
+  console.log(`[API Request Data]`, JSON.stringify(config.data))
 
   return config
 })

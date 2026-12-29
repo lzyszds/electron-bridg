@@ -68,7 +68,18 @@ export interface HandlerDeps {
    * 返回用户输入的明文 PIN；用户取消时 resolve null。
    */
   requestPaymentPassword?: (prompt: PaymentPrompt) => Promise<PaymentPromptResult | null>
-  /** 记录 Electron 方向的完全体请求/响应报文 */
+  /** 将 Electron 底层请求/响应报文直接挂载到对应的桥接调用记录（避免拆分刷屏） */
+  attachWire?: (
+    callId: string | undefined,
+    entry: {
+      action: string
+      message: string
+      level?: LogLevel
+      detail?: unknown
+      wire: ElectronWirePayload
+    }
+  ) => void
+  /** 记录 Electron 方向的完全体请求/响应报文（兼容无 callId 的独立上报） */
   logWire?: (entry: {
     action: string
     message: string
@@ -397,7 +408,6 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
     }
 
     const password = md5Hex(result.pin)
-    log('[goPayment] 支付密码已确认（已转为 32 位 MD5，明文不记录）')
     return {
       action: 'VERIFY_SUCCESS',
       msg: '',
@@ -459,41 +469,13 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
   })
 
   // 刷新 token
-  bridge.registerHandler('refreshToken', async (data) => {
-    log('[refreshToken]', data)
-    const authData = buildAuthData(getConfig())
-    deps.logWire?.({
-      action: 'refreshToken',
-      message: `H5 请求刷新凭证完全体`,
-      level: 'info',
-      detail: authData,
-      wire: {
-        channel: 'refreshToken',
-        action: 'refreshToken',
-        status: 200,
-        response: { data: authData }
-      }
-    })
-    return authData
+  bridge.registerHandler('refreshToken', async () => {
+    return buildAuthData(getConfig())
   })
 
   // 获取认证信息
-  bridge.registerHandler('getAuth', async (data) => {
-    log('[getAuth]', data)
-    const authData = buildAuthData(getConfig())
-    deps.logWire?.({
-      action: 'getAuth',
-      message: `H5 获取认证凭证完全体 (userID: ${authData.userID || '未登录'})`,
-      level: 'info',
-      detail: authData,
-      wire: {
-        channel: 'getAuth',
-        action: 'getAuth',
-        status: 200,
-        response: { data: authData }
-      }
-    })
-    return authData
+  bridge.registerHandler('getAuth', async () => {
+    return buildAuthData(getConfig())
   })
 
   // 获取初始化数据
@@ -662,7 +644,7 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
   mock('settings')
 
   // HTTP 代理：主进程转发（模拟 Flutter JsBridgeProxy 代发，含自动鉴权与签名）
-  bridge.registerHandler('proxy', async (rawPayload) => {
+  bridge.registerHandler('proxy', async (rawPayload, meta) => {
     // 兼容 payload 与 payload.data 嵌套格式
     const payload =
       rawPayload && typeof rawPayload === 'object' && 'data' in (rawPayload as any)
@@ -693,52 +675,45 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
     const finalUrl = res?.requestInfo?.url || String(obj.url)
     const status = res?.status ?? 200
 
-    // 记录 Electron 方向网络请求完全体（含完整 Headers、签名、Body 及响应）
-    deps.logWire?.({
+    const wirePayload: ElectronWirePayload = {
+      channel: 'proxy',
       action: `HTTP ${finalMethod}`,
-      message: `${finalMethod} ${finalUrl} [${status} ${res?.statusText || ''}] (${duration}ms)`,
-      level: status >= 400 ? (status >= 500 ? 'error' : 'warn') : 'info',
-      detail: {
-        request: {
-          url: finalUrl,
-          method: finalMethod,
-          headers: res?.requestInfo?.headers,
-          params: obj.params,
-          body: res?.requestInfo?.body,
-          rawBody: obj.body
-        },
-        response: {
-          status,
-          statusText: res?.statusText,
-          headers: res?.headers,
-          data: res?.data
-        },
-        durationMs: duration,
-        sizeBytes: res?.sizeBytes
+      status,
+      statusText: res?.statusText,
+      durationMs: duration,
+      sizeBytes: res?.sizeBytes,
+      request: {
+        url: finalUrl,
+        method: finalMethod,
+        headers: res?.requestInfo?.headers,
+        params: obj.params,
+        body: res?.requestInfo?.body,
+        rawBody: obj.body,
+        extra: {
+          h5Headers: obj.header,
+          rawPayload
+        }
       },
-      wire: {
-        channel: 'proxy',
-        action: `HTTP ${finalMethod}`,
+      response: {
         status,
         statusText: res?.statusText,
-        durationMs: duration,
-        sizeBytes: res?.sizeBytes,
-        request: {
-          url: finalUrl,
-          method: finalMethod,
-          headers: res?.requestInfo?.headers,
-          params: obj.params,
-          body: res?.requestInfo?.body,
-          rawBody: obj.body
-        },
-        response: {
-          status,
-          statusText: res?.statusText,
-          headers: res?.headers,
-          data: res?.data
-        }
+        headers: res?.headers,
+        data: res?.data
       }
-    })
+    }
+
+    const wireEntry = {
+      action: `HTTP ${finalMethod}`,
+      message: `${finalMethod} ${finalUrl}`,
+      level: (status >= 400 ? (status >= 500 ? 'error' : 'warn') : 'info') as LogLevel,
+      wire: wirePayload
+    }
+
+    if (deps.attachWire) {
+      deps.attachWire(meta?.callId, wireEntry)
+    } else {
+      deps.logWire?.(wireEntry)
+    }
 
     const authErr = checkAuthError(res?.status, res?.data)
     if (authErr) {
@@ -753,43 +728,17 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
       deps.onAuthExpired?.(`${authErr} (${shortPath})`)
     }
 
-    log(`[proxy] ← ${finalMethod} ${finalUrl} [HTTP ${status}]`, res?.data)
     return res?.data
   })
 
   // 节点配置获取：还原 Flutter JsBridgeNodeConfig.fetch()
-  bridge.registerHandler('getNodeConfig', async (data) => {
-    log('[getNodeConfig] 获取当前环境节点配置', data)
+  bridge.registerHandler('getNodeConfig', async () => {
     const result = await window.bridge.getNodeConfig()
-    log('[getNodeConfig] 结果:', result)
-    // H5 的 fetchNodeConfigFromApp 既接受 { data: {...} } 也接受 {...}，但 webview preload
-    // 的 contextBridge 会把 Promise 返回值深拷贝一次，嵌套的 data 偶尔会丢。
-    // 这里统一摊平成顶层字段，保证 content 一定能被 H5 读到（否则会报 node config empty）。
     const nodeUrl = result?.data?.url || ''
     const nodeContent = result?.data?.content || ''
     if (!nodeContent) {
       log('[getNodeConfig] 警告：节点内容为空，H5 会退回默认节点')
     }
-
-    deps.logWire?.({
-      action: 'getNodeConfig',
-      message: `获取节点配置完全体: ${result?.data?.url || '默认节点'}`,
-      level: 'info',
-      detail: result,
-      wire: {
-        channel: 'getNodeConfig',
-        action: 'getNodeConfig',
-        status: 200,
-        request: {
-          url: result?.data?.url,
-          extra: { input: data }
-        },
-        response: {
-          status: 200,
-          data: result?.data
-        }
-      }
-    })
 
     return {
       // 两种壳形同时给出，兼容 H5 的 normalizeNodeConfigResponse

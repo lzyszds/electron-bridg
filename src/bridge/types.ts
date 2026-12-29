@@ -45,8 +45,15 @@ export interface ElectronWirePayload {
   }
 }
 
+export interface LogBizError {
+  code: string | number
+  msg: string
+}
+
 export interface LogEntry {
   id: number
+  /** 桥接调用唯一关联 ID（如 jsbridge:12 / eco:5），用于把 REQ / Wire / RES 聚合为单条记录 */
+  callId?: string
   source: LogSource
   level: LogLevel
   message: string
@@ -54,6 +61,16 @@ export interface LogEntry {
   direction?: 'in' | 'out'
   action?: string
   timestamp: number
+  /** 桥接/请求的当前生命周期状态 */
+  status?: 'pending' | 'success' | 'error'
+  /** 桥接/请求总耗时（ms） */
+  durationMs?: number
+  /** 桥接请求原始入参（不脱敏） */
+  requestData?: unknown
+  /** 桥接返回原始结果（不脱敏） */
+  responseData?: unknown
+  /** 响应中解析出的业务错误码（如 HTTP 200 但 ErrCode=50） */
+  bizError?: LogBizError
   wire?: ElectronWirePayload
 }
 

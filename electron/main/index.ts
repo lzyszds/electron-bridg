@@ -164,6 +164,18 @@ const store = new Store({
 })
 
 let mainWindow: BrowserWindow | null = null
+let webviewDevToolsWin: BrowserWindow | null = null
+
+function closeWebviewDevToolsWindow(): void {
+  if (webviewDevToolsWin && !webviewDevToolsWin.isDestroyed()) {
+    try {
+      webviewDevToolsWin.close()
+    } catch {
+      // 忽略
+    }
+  }
+  webviewDevToolsWin = null
+}
 
 function createWindow(): void {
   const iconPath = join(__dirname, '../../build/icon.png')
@@ -189,6 +201,11 @@ function createWindow(): void {
 
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show()
+  })
+
+  mainWindow.on('closed', () => {
+    closeWebviewDevToolsWindow()
+    mainWindow = null
   })
 
   // 开发环境加载 dev server，生产环境加载打包产物
@@ -468,7 +485,7 @@ function registerBridgeIpc(): void {
         }
         console.log(
           `[Proxy Bridge] Wallet 鉴权 ${method.toUpperCase()} ${target.host}${target.pathname} Authorization=${
-            walletToken ? `${walletToken.slice(0, 16)}...` : '(未注入，当前环境未登录?)'
+            walletToken || '(未注入，当前环境未登录?)'
           } hasWalletToken=${Boolean(tokens.walletToken)} hasSecret=${Boolean(tokens.secretKey)}`
         )
         // 对齐 Flutter WalletDio：Kbit-Token 带 Bearer 前缀
@@ -1016,15 +1033,94 @@ function registerDevTools(): void {
   })
 
   // IPC 切换 Webview DevTools
-  ipcMain.on('devtools:toggleWebview', () => {
-    for (const wc of webContents.getAllWebContents()) {
-      if (wc !== mainWindow?.webContents && !wc.isDestroyed()) {
-        if (wc.isDevToolsOpened()) {
-          wc.closeDevTools()
-        } else {
-          wc.openDevTools({ mode: 'detach' })
-        }
+  // 注意：
+  // 1. 必须按 getType() === 'webview' 精确筛选，避免误把 DevTools 自身当作目标再次 openDevTools
+  // 2. 开启 DevTools 前必须先安全 detach 触控模拟占用的 wc.debugger，避免 Chromium 同一个 CDP AgentHost 冲突导致刷新崩溃
+  // 3. 使用独立受控的 BrowserWindow 承载 DevTools（setDevToolsWebContents），规避 Electron 33 macOS 上内置 detach DevTools 在 webview 刷新时的生命周期崩溃
+  ipcMain.on('devtools:toggleWebview', async () => {
+    const targetWc = webContents
+      .getAllWebContents()
+      .find((wc) => !wc.isDestroyed() && wc.getType() === 'webview')
+
+    if (!targetWc) {
+      closeWebviewDevToolsWindow()
+      return
+    }
+
+    if (targetWc.isDevToolsOpened() || (webviewDevToolsWin && !webviewDevToolsWin.isDestroyed())) {
+      try {
+        if (targetWc.isDevToolsOpened()) targetWc.closeDevTools()
+      } catch {
+        // 忽略
       }
+      closeWebviewDevToolsWindow()
+      return
+    }
+
+    // 若触控模拟正在占用 CDP debugger，先彻底卸载并等一个 tick，避免和 DevTools 抢占导致原生崩溃
+    if (targetWc.debugger.isAttached()) {
+      try {
+        await targetWc.debugger.sendCommand('Emulation.setEmitTouchEventsForMouse', {
+          enabled: false
+        })
+        await targetWc.debugger.sendCommand('Emulation.setTouchEmulationEnabled', {
+          enabled: false
+        })
+      } catch {
+        // 忽略
+      }
+      try {
+        targetWc.debugger.detach()
+      } catch {
+        // 忽略
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(BRIDGE_CHANNELS.TOUCH_EMULATION_STATE, {
+          webContentsId: targetWc.id,
+          enabled: false,
+          reason: 'replaced_by_devtools'
+        })
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    }
+
+    if (targetWc.isDestroyed()) return
+
+    try {
+      const devWin = new BrowserWindow({
+        width: 1100,
+        height: 760,
+        title: 'H5 调试控制台 (DevTools)',
+        autoHideMenuBar: true,
+        webPreferences: {
+          nodeIntegration: false,
+          contextIsolation: true
+        }
+      })
+      webviewDevToolsWin = devWin
+
+      devWin.on('closed', () => {
+        if (webviewDevToolsWin === devWin) webviewDevToolsWin = null
+        try {
+          if (!targetWc.isDestroyed() && targetWc.isDevToolsOpened()) {
+            targetWc.closeDevTools()
+          }
+        } catch {
+          // 忽略
+        }
+      })
+
+      targetWc.once('destroyed', () => {
+        if (webviewDevToolsWin === devWin) {
+          closeWebviewDevToolsWindow()
+        }
+      })
+
+      targetWc.setDevToolsWebContents(devWin.webContents)
+      targetWc.openDevTools({ mode: 'detach' })
+    } catch (err) {
+      console.warn('[DevTools] 打开 H5 调试窗口失败:', err)
+      closeWebviewDevToolsWindow()
     }
   })
 
@@ -1035,6 +1131,11 @@ function registerDevTools(): void {
       const wc = webContents.fromId(webContentsId)
       if (!wc || wc.isDestroyed()) {
         return { enabled: false, error: 'WebView 未就绪' }
+      }
+
+      // H5 调试控制台打开期间严禁 attach wc.debugger，否则刷新页面时会触发 Chromium CDP 冲突崩溃
+      if (enabled && wc.isDevToolsOpened()) {
+        return { enabled: false, error: 'H5 调试控制台已打开，请先关闭后再开启触控模拟' }
       }
 
       if (!touchEmulationListeners.has(webContentsId)) {
@@ -1152,6 +1253,40 @@ function setupNetworkSecurity(): void {
     callback(true)
   })
 }
+
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() !== 'webview') return
+
+  // 任何途径打开 webview DevTools 时，立刻卸载触控模拟 debugger，防止两者抢占 CDP 通道
+  contents.on('devtools-opened', () => {
+    if (contents.debugger.isAttached()) {
+      try {
+        contents.debugger.detach()
+      } catch {
+        // 忽略
+      }
+    }
+  })
+
+  contents.on('render-process-gone', (_e, details) => {
+    console.error('[WebView] 渲染进程异常退出:', details.reason, details.exitCode)
+    if (contents.debugger.isAttached()) {
+      try {
+        contents.debugger.detach()
+      } catch {
+        // 忽略
+      }
+    }
+  })
+})
+
+process.on('uncaughtException', (err) => {
+  console.error('[Main] 未捕获异常（已拦截，防止应用直接崩溃）:', err)
+})
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Main] 未处理的 Promise 拒绝:', reason)
+})
 
 app.whenReady().then(() => {
   setupNetworkSecurity()
