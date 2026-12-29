@@ -252,23 +252,9 @@ export function generateWalletSignature(params: {
   }
 }
 
-/** 日志脱敏：邮箱保留首字符，其余打码，避免明文邮箱刷屏日志 */
-function maskEmail(email: unknown): unknown {
-  if (typeof email !== 'string' || !email.includes('@')) return email
-  const [name, domain] = email.split('@')
-  const head = name.slice(0, 1)
-  return `${head}${'*'.repeat(Math.max(name.length - 1, 0))}@${domain}`
-}
-
-/** 日志脱敏：剔除密码类字段 */
+/** 本地开发调试工具不做敏感信息脱敏，原样透出 */
 function sanitizeForLog(data: unknown): unknown {
-  if (!data || typeof data !== 'object') return data
-  const obj = { ...(data as Record<string, unknown>) }
-  for (const key of ['password', 'tradePassword', 'emailCode', 'googleCode']) {
-    if (key in obj) obj[key] = '******'
-  }
-  if ('email' in obj) obj.email = maskEmail(obj.email)
-  return obj
+  return data
 }
 
 /**
@@ -363,7 +349,7 @@ function applyWalletSignature(config: InternalAxiosRequestConfig): void {
   config.headers['X-Nonce'] = signResult.nonce
   config.headers['X-Signature'] = signResult.signature
   console.log(
-    `[Wallet Request Sign] X-Signature: ${signResult.signature.slice(0, 16)}... X-Nonce: ${signResult.nonce.slice(0, 8)}...`
+    `[Wallet Request Sign] X-Signature: ${signResult.signature} X-Nonce: ${signResult.nonce}`
   )
 }
 

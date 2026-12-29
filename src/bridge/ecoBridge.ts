@@ -4,6 +4,9 @@ import type { PaymentPasswordRequest } from '../components/PaymentPasswordDialog
 import { md5Hex } from '../lib/md5'
 
 export interface EcoBridgeEvent {
+  callId?: string
+  kind?: 'request' | 'response' | 'event'
+  resolved?: boolean
   direction: 'in' | 'out'
   action: string
   data?: unknown
@@ -55,7 +58,12 @@ export class EcoOpenSdkBridge {
   async pushEvent(method: string, result: Record<string, unknown> = {}): Promise<void> {
     const payload = JSON.stringify({ method, result })
     const script = `(function(){try{var m=${JSON.stringify(payload)};if(window.qqlink&&typeof window.qqlink._onMessage==='function'){window.qqlink._onMessage(m);}}catch(e){}})();`
-    this.opts.onEvent({ direction: 'out', action: `[EcoSDK] event:${method}`, data: result })
+    this.opts.onEvent({
+      kind: 'event',
+      direction: 'out',
+      action: `[EcoSDK] event:${method}`,
+      data: result
+    })
     try {
       await this.opts.executor(script)
     } catch {
@@ -79,8 +87,11 @@ export class EcoOpenSdkBridge {
     const encoded = encodeURIComponent(JSON.stringify(response)).replace(/\+/g, '%20')
     const script = `(function(){try{var m='${encoded}';if(typeof window.__QQLinkEcoOnNativeMessage==='function'){window.__QQLinkEcoOnNativeMessage(m);}}catch(e){}})();`
     this.opts.onEvent({
+      callId: `eco:${id}`,
+      kind: 'response',
+      resolved,
       direction: 'out',
-      action: `[EcoSDK] ${action} (${resolved ? 'resolve' : 'reject'})`,
+      action: `[EcoSDK] ${action}`,
       data
     })
     try {
@@ -115,6 +126,8 @@ export class EcoOpenSdkBridge {
     const data = message.data
 
     this.opts.onEvent({
+      callId: `eco:${id}`,
+      kind: 'request',
       direction: 'in',
       action: `[EcoSDK] ${action}`,
       data

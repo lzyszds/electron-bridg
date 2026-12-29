@@ -172,6 +172,19 @@ export function getClientVersion(cfg?: AppConfig): { version: string; fullVersio
   }
 }
 
+function sanitizeTurnstileSiteKey(envMode: EnvMode, value?: string): string {
+  const cleaned = (value ?? '').trim()
+  if (!cleaned) return ENV_PRESETS[envMode]?.turnstileSiteKey || ''
+  // 防止切换环境时把另一环境的预设 siteKey 误写进当前环境缓存
+  if (envMode === 'prod' && cleaned === ENV_PRESETS.test.turnstileSiteKey) {
+    return ENV_PRESETS.prod.turnstileSiteKey
+  }
+  if (envMode !== 'prod' && cleaned === ENV_PRESETS.prod.turnstileSiteKey) {
+    return ENV_PRESETS[envMode].turnstileSiteKey
+  }
+  return cleaned
+}
+
 function getDomainForEnv(
   envMode: EnvMode,
   envDomains?: Partial<Record<EnvMode, EnvDomainConfig>>
@@ -182,7 +195,7 @@ function getDomainForEnv(
     h5BaseUrl: migrateLegacyH5Host(saved?.h5BaseUrl || preset.h5BaseUrl),
     walletUrl: saved?.walletUrl || preset.walletUrl,
     apiBaseUrl: saved?.apiBaseUrl || preset.apiBaseUrl,
-    turnstileSiteKey: saved?.turnstileSiteKey || preset.turnstileSiteKey,
+    turnstileSiteKey: sanitizeTurnstileSiteKey(envMode, saved?.turnstileSiteKey),
     turnstilePageUrl: saved?.turnstilePageUrl || preset.turnstilePageUrl
   }
 }
@@ -238,8 +251,20 @@ function merge(base: AppConfig, patch: Partial<AppConfig>): AppConfig {
       : h5BaseUrl,
     walletUrl,
     apiBaseUrl,
-    turnstileSiteKey: patch.turnstileSiteKey ?? mergedEnvDomains[envMode]?.turnstileSiteKey ?? ENV_PRESETS[envMode].turnstileSiteKey,
+    turnstileSiteKey: sanitizeTurnstileSiteKey(
+      envMode,
+      patch.turnstileSiteKey ?? mergedEnvDomains[envMode]?.turnstileSiteKey
+    ),
     turnstilePageUrl: patch.turnstilePageUrl ?? mergedEnvDomains[envMode]?.turnstilePageUrl ?? ENV_PRESETS[envMode].turnstilePageUrl
+  }
+
+  for (const mode of ['prod', 'test', 'local'] as const) {
+    if (mergedEnvDomains[mode]) {
+      mergedEnvDomains[mode] = {
+        ...mergedEnvDomains[mode]!,
+        turnstileSiteKey: sanitizeTurnstileSiteKey(mode, mergedEnvDomains[mode]!.turnstileSiteKey)
+      }
+    }
   }
 
   return {
@@ -257,7 +282,10 @@ function merge(base: AppConfig, patch: Partial<AppConfig>): AppConfig {
     usStockWsUrl: patch.usStockWsUrl ?? base.usStockWsUrl ?? DEFAULT_CONFIG.usStockWsUrl,
     usStockWsApiKey: patch.usStockWsApiKey ?? base.usStockWsApiKey ?? DEFAULT_CONFIG.usStockWsApiKey,
     appVersion: normalizeAppVersion(patch.appVersion ?? base.appVersion ?? DEFAULT_CONFIG.appVersion),
-    turnstileSiteKey: (patch.turnstileSiteKey ?? targetCached.turnstileSiteKey ?? base.turnstileSiteKey ?? '').trim(),
+    turnstileSiteKey: sanitizeTurnstileSiteKey(
+      envMode,
+      patch.turnstileSiteKey ?? targetCached.turnstileSiteKey ?? base.turnstileSiteKey
+    ),
     turnstilePageUrl: (patch.turnstilePageUrl ?? targetCached.turnstilePageUrl ?? base.turnstilePageUrl ?? '').trim(),
     proxy: { ...base.proxy, ...patch.proxy }
   }

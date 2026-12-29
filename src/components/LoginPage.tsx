@@ -85,6 +85,8 @@ function LoginPage({ onLoginSuccess, initialEnvMode, notice }: LoginPageProps) {
   const [verifyState, setVerifyState] = useState<VerifyState | null>(null)
   const [verifySubmitting, setVerifySubmitting] = useState(false)
   const [verifyError, setVerifyError] = useState('')
+  /** 记录已收到 20001 + needCaptcha=true 的账号，下次点击登录时先弹出人机验证再提交 */
+  const pendingCaptchaMapRef = useRef<Map<string, NonNullable<Awaited<ReturnType<NonNullable<typeof window.auth>['login']>>['captcha']>>>(new Map())
 
   // 从 electron-store 同步已保存账号列表（仅首次挂载时拉取合并）
   useEffect(() => {
@@ -232,12 +234,49 @@ function LoginPage({ onLoginSuccess, initialEnvMode, notice }: LoginPageProps) {
     emailCode?: string
     googleCode?: string
   }) => {
-    let result = await callLogin(payload)
+    const accountKey = `${payload.envMode}:${payload.email.trim().toLowerCase()}`
+    const pendingCaptcha = pendingCaptchaMapRef.current.get(accountKey)
+
+    let initialPayload: Parameters<typeof callLogin>[0] = payload
+    if (pendingCaptcha) {
+      console.log('[LoginPage] 账号上次触发 needCaptcha=true，本次登录前置弹出人机验证 ->', pendingCaptcha)
+      if (!window.auth?.solveCaptcha) {
+        return {
+          success: false,
+          errCode: -1,
+          errMsg: '当前窗口不支持弹出 Cloudflare 人机验证（window.auth.solveCaptcha 不可用）',
+          errDlt: ''
+        }
+      }
+      const captchaRes = await window.auth.solveCaptcha(pendingCaptcha)
+      if (!captchaRes?.success || !captchaRes.token) {
+        return {
+          success: false,
+          errCode: -1,
+          errMsg: captchaRes?.errMsg || (captchaRes?.cancelled ? '已取消人机验证' : '人机验证未完成'),
+          errDlt: ''
+        }
+      }
+      initialPayload = {
+        ...payload,
+        captchaProvider: captchaRes.provider || 'turnstile',
+        captchaToken: captchaRes.token,
+        captchaAction: captchaRes.action || pendingCaptcha.action || 'password_login'
+      }
+    }
+
+    let result = await callLogin(initialPayload)
+    if (result?.success) {
+      pendingCaptchaMapRef.current.delete(accountKey)
+      return result
+    }
+
     let captchaAttempts = 0
     while (result && !result.success && result.captcha && captchaAttempts < 2) {
       // 20001（密码错误）即使带 needCaptcha=true 也不要拿同一个错误密码自动重试死循环：
-      // 直接停下来提示用户密码错误（对齐原生 LoginCaptchaSignals.kt）。
+      // 记录该账号需要人机验证，停下来提示用户核对密码；下次点登录时会自动前置弹出人机验证。
       if (result.errCode === 20001) {
+        pendingCaptchaMapRef.current.set(accountKey, result.captcha)
         break
       }
       captchaAttempts += 1
@@ -263,8 +302,19 @@ function LoginPage({ onLoginSuccess, initialEnvMode, notice }: LoginPageProps) {
         captchaToken: captchaRes.token,
         captchaAction: captchaRes.action || result.captcha.action || 'password_login'
       })
+      if (result?.success) {
+        pendingCaptchaMapRef.current.delete(accountKey)
+        break
+      }
     }
-    return result
+
+    if (result && !result.captcha) {
+      pendingCaptchaMapRef.current.delete(accountKey)
+    }
+    return {
+      ...result,
+      _captchaSubmitted: Boolean(pendingCaptcha || captchaAttempts > 0)
+    }
   }
 
   const completeLogin = async (
@@ -352,7 +402,12 @@ function LoginPage({ onLoginSuccess, initialEnvMode, notice }: LoginPageProps) {
         return
       }
 
-      const detailedErr = formatApiError(result?.errMsg, result?.errDlt, result?.errCode)
+      const detailedErr =
+        result?.errCode === 20001 && result?.captcha
+          ? '_captchaSubmitted' in result && result._captchaSubmitted
+            ? '人机验证已通过，但服务端仍返回密码错误 (20001)，请核对该账号在当前环境的密码'
+            : '账号或密码错误（当前账号已触发人机验证，请核对密码后重新登录，下次登录将自动弹出人机验证）'
+          : formatApiError(result?.errMsg, result?.errDlt, result?.errCode)
       setError(detailedErr)
       console.error('[LoginPage] 登录失败完整信息:', {
         errCode: result?.errCode,
