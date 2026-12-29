@@ -13,6 +13,7 @@ import { STORE_CHANNELS } from '../shared/types'
 import {
   BRIDGE_CHANNELS,
   type HttpRequestPayload,
+  type PureBApiRequestPayload,
   type SaveImagePayload,
   type UploadFilePayload
 } from '../shared/bridge'
@@ -53,7 +54,14 @@ import {
 } from './usStockWs'
 import { WS_CHANNELS, type WsIncomingPayload, type WsKind } from '../shared/ws'
 import { getProxyAgent } from './proxy'
-import { login as loginApi, getMachineId, type LoginParams, type LoginResult } from './api'
+import { executePureBApiRequest } from './purebApiRequest'
+import {
+  login as loginApi,
+  sendPureBLoginEmailCode,
+  getMachineId,
+  type LoginParams,
+  type LoginResult
+} from './api'
 import {
   sendEmailCode,
   fetchPubKey,
@@ -666,6 +674,12 @@ function registerBridgeIpc(): void {
     }
   )
 
+  // Pure-B apiRequest v2：独立于旧 proxy，主进程执行严格路由/鉴权策略。
+  ipcMain.handle(
+    BRIDGE_CHANNELS.PUREB_API_REQUEST,
+    async (_event, payload: PureBApiRequestPayload) => executePureBApiRequest(payload)
+  )
+
   // getNodeConfig handler：返回当前环境对应的节点 txt 原文（还原 Flutter JsBridgeNodeConfig）
   ipcMain.handle(BRIDGE_CHANNELS.GET_NODE_CONFIG, () => {
     const cfg = loadConfig()
@@ -848,7 +862,15 @@ function registerAuthIpc(): void {
       console.log(`[Auth IPC] >>> 收到前端登录请求 (${targetEnv}), 账号:`, params.email)
       try {
         const result = await loginApi(params)
-        console.log('[Auth IPC] <<< 登录 API 解析结果:', JSON.stringify(result))
+        console.log('[Auth IPC] <<< 登录 API 解析结果:', JSON.stringify({
+          errCode: result.errCode,
+          errMsg: result.errMsg,
+          hasToken: Boolean(result.data?.token || result.data?.chatToken),
+          hasRefreshToken: Boolean(result.data?.refreshToken),
+          userID: result.data?.userID || '',
+          verify: result.verify,
+          captcha: result.captcha
+        }))
 
         const chatToken = (result.data?.chatToken || result.data?.token || '') as string
         if (result.errCode === 0 && result.data && chatToken) {
@@ -930,6 +952,19 @@ function registerAuthIpc(): void {
     ) => {
       const defaultAction = getWalletCaptchaAction(params.codeType)
       try {
+        const cfg = loadConfig()
+        const requestedEnv = cfg.envMode === 'local' ? cfg.localBackend || 'test' : cfg.envMode || 'prod'
+        const pureBResult = await sendPureBLoginEmailCode(
+          {
+            email: params.email,
+            captchaProvider: params.captchaProvider,
+            captchaToken: params.captchaToken,
+            captchaAction: params.captchaAction
+          },
+          requestedEnv
+        )
+        if (pureBResult) return pureBResult
+
         const result = await sendEmailCode(params)
         const errCode = getWalletErrCode(result)
         if (errCode !== null && errCode !== 0) {

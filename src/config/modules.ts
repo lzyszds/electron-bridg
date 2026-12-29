@@ -430,6 +430,18 @@ export function replaceUrlOrigin(currentUrl: string, targetBaseUrl: string): str
     cur.protocol = target.protocol
     cur.hostname = target.hostname
     cur.port = target.port
+
+    // A local H5 base may include a mounted prefix such as `/h5`; preserve it
+    // when switching origins instead of navigating back to the server root.
+    const targetBasePath = target.pathname.replace(/\/+$/, '')
+    const currentPath = cur.pathname || '/'
+    if (targetBasePath && targetBasePath !== '/') {
+      if (currentPath !== targetBasePath && !currentPath.startsWith(`${targetBasePath}/`)) {
+        cur.pathname = `${targetBasePath}${currentPath.startsWith('/') ? currentPath : `/${currentPath}`}`
+      }
+    } else if (currentPath === '/h5' || currentPath.startsWith('/h5/')) {
+      cur.pathname = currentPath.slice('/h5'.length) || '/'
+    }
     return withAppChannel(cur.toString())
   } catch {
     return null

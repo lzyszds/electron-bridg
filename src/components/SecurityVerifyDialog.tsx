@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
-import { EMAIL_CODE_TYPE_LOGIN, VERIFY_TYPE_GOOGLE } from '../../electron/shared/verify'
+import {
+  EMAIL_CODE_TYPE_LOGIN,
+  VERIFY_TYPE_EMAIL,
+  VERIFY_TYPE_GOOGLE,
+  normalizeVerifyType
+} from '../../electron/shared/verify'
 
 const COUNTDOWN_SECONDS = 60
 
@@ -203,8 +208,9 @@ export default function SecurityVerifyDialog({
   onClose,
   onSubmit
 }: SecurityVerifyDialogProps) {
-  const needEmail = verifiys.includes('1')
-  const needGoogle = verifiys.includes(VERIFY_TYPE_GOOGLE)
+  const normalizedVerifyTypes = verifiys.map(normalizeVerifyType)
+  const needEmail = normalizedVerifyTypes.includes(VERIFY_TYPE_EMAIL)
+  const needGoogle = normalizedVerifyTypes.includes(VERIFY_TYPE_GOOGLE)
   const multiStep = needEmail && needGoogle
 
   const [step, setStep] = useState(0)

@@ -1,4 +1,4 @@
-import { createHash, publicEncrypt, constants } from 'node:crypto'
+import { createHash, generateKeyPairSync, publicEncrypt, sign as signData, constants, type KeyObject } from 'node:crypto'
 import axios, { type AxiosInstance, type InternalAxiosRequestConfig } from 'axios'
 import { v4 as uuidv4 } from 'uuid'
 import pkg from 'node-machine-id'
@@ -9,6 +9,8 @@ import { getProxyAgent } from './proxy'
 import {
   DEFAULT_VERIFY_TYPES,
   ERR_NEED_SECURITY_VERIFY,
+  VERIFY_TYPE_EMAIL,
+  VERIFY_TYPE_GOOGLE,
   parseCaptchaRequirement,
   parseVerifyRequirement,
   type CaptchaRequirement,
@@ -71,6 +73,109 @@ const requestSkipToken: AxiosInstance = axios.create({
   timeout: 15000,
   proxy: false
 })
+
+const PUREB_API_ORIGIN = 'https://api.qqchat.com'
+const pureBAuthClient: AxiosInstance = axios.create({
+  timeout: 20_000,
+  proxy: false,
+  validateStatus: () => true
+})
+
+interface PendingPureBLogin {
+  loginId: string
+  loginToken: string
+  email: string
+  requiresEmailOtp: boolean
+  requiresTotp: boolean
+  requiresWhatsApp: boolean
+  requiresDeviceProof: boolean
+  deviceKey?: { privateKey: KeyObject; publicKey: string }
+}
+
+const pendingPureBLogins = new Map<EnvMode, PendingPureBLogin>()
+
+function parsePureBExpiresAt(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const numeric = Number(value)
+    if (Number.isFinite(numeric)) return numeric
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return Math.floor(parsed / 1000)
+  }
+  return Math.floor(Date.now() / 1000) + 7_776_000
+}
+
+function normalizePureBAuthData(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return {}
+  const root = raw as Record<string, unknown>
+  const nested = root.data ?? root.ResData
+  return nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : root
+}
+
+function normalizePureBAuthError(raw: unknown, status: number): { errCode: number; errMsg: string; errDlt: string } {
+  const root = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const data = normalizePureBAuthData(raw)
+  const code = toNumber(root.errCode ?? root.ErrCode ?? root.code ?? root.Code ?? data.code)
+  const message = String(
+    root.errMsg ?? root.ErrMsg ?? root.message ?? root.msg ?? data.message ?? `HTTP ${status}`
+  ).trim()
+  const detail = String(root.errDlt ?? root.ErrDlt ?? data.errDlt ?? '').trim()
+  return { errCode: code ?? status, errMsg: message || `HTTP ${status}`, errDlt: detail }
+}
+
+function base64Url(value: Buffer): string {
+  return value.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function createPureBDeviceKey(): { privateKey: KeyObject; publicKey: string } {
+  const pair = generateKeyPairSync('ed25519')
+  const der = pair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer
+  return { privateKey: pair.privateKey, publicKey: base64Url(der.subarray(-32)) }
+}
+
+async function buildPureBDeviceProof(pending: PendingPureBLogin): Promise<{
+  devicePurpose: 'ENROLL'
+  deviceProof: { challenge_uuid: string; signature: string }
+} | null> {
+  const deviceKey = pending.deviceKey ?? createPureBDeviceKey()
+  pending.deviceKey = deviceKey
+  const response = await pureBAuthRequest(`/v1/auth/login/${encodeURIComponent(pending.loginId)}/device-challenge`, {
+    login_token: pending.loginToken,
+    purpose: 'ENROLL',
+    public_key: deviceKey.publicKey
+  })
+  if (response.status < 200 || response.status >= 300) return null
+  const data = normalizePureBAuthData(response.data)
+  const challengeUuid = String(data.challenge_uuid ?? data.challengeUuid ?? '').trim()
+  const signingPayload = String(data.signing_payload ?? data.signingPayload ?? '').trim()
+  if (!challengeUuid || !signingPayload) return null
+  let payload: Buffer
+  try {
+    payload = Buffer.from(signingPayload.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(signingPayload.length / 4) * 4, '='), 'base64')
+  } catch {
+    return null
+  }
+  const signature = signData(null, payload, deviceKey.privateKey)
+  return {
+    devicePurpose: 'ENROLL',
+    deviceProof: { challenge_uuid: challengeUuid, signature: base64Url(signature) }
+  }
+}
+
+async function pureBAuthRequest(path: string, body: Record<string, unknown>) {
+  const agent = getProxyAgent()
+  return pureBAuthClient.post(`${PUREB_API_ORIGIN}${path}`, body, {
+    headers: {
+      operationID: uuidv4(),
+      AppType: 'QQLink',
+      DeviceId: getMachineId(),
+      'Accept-Language': 'zh-CN',
+      'User-Agent': 'okhttp/4.12.0',
+      'Content-Type': 'application/json'
+    },
+    ...(agent ? { httpsAgent: agent, httpAgent: agent } : {})
+  })
+}
 
 requestSkipToken.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const appConfig = loadConfig()
@@ -206,9 +311,181 @@ async function buildLoginPassword(plainPwd: string, baseUrl: string): Promise<st
   }
 }
 
+async function tryPureBLogin(params: LoginParams, targetEnv: EnvMode): Promise<LoginResult | null> {
+  const identifier = (params.email ?? '').trim()
+  if (!identifier || !params.password) return null
+
+  const pending = pendingPureBLogins.get(targetEnv)
+  const body: Record<string, unknown> = pending
+    ? {
+        login_token: pending.loginToken,
+        client_type: 'mobile',
+        installation_id: getMachineId(),
+        device_name: 'macOS Electron',
+        ...(params.emailCode ? { email_code: params.emailCode } : {}),
+        ...(params.googleCode ? { totp: params.googleCode } : {})
+      }
+    : {
+        identifier_kind: 'EMAIL',
+        identifier,
+        password: params.password,
+        client_type: 'mobile',
+        installation_id: getMachineId(),
+        device_name: 'macOS Electron'
+      }
+
+  if (pending?.requiresDeviceProof) {
+    const proof = await buildPureBDeviceProof(pending)
+    if (!proof) {
+      return {
+        errCode: 401,
+        errMsg: '设备验证失败，请重新登录',
+        errDlt: '',
+        data: {} as LoginResult['data']
+      }
+    }
+    body.device_purpose = proof.devicePurpose
+    body.device_proof = proof.deviceProof
+  }
+
+  if (!pending && params.captchaToken) {
+    body.captchaProvider = params.captchaProvider || 'turnstile'
+    body.captchaToken = params.captchaToken
+    if (params.captchaAction) body.captchaAction = params.captchaAction
+  }
+
+  const response = await pureBAuthRequest(pending ? `/v1/auth/login/${pending.loginId}/complete` : '/v1/auth/login', body)
+  if (response.status === 404 || response.status === 405 || response.status === 501) return null
+
+  const raw = response.data ?? {}
+  const data = normalizePureBAuthData(raw)
+  if (response.status >= 200 && response.status < 300) {
+    const accessToken = String(data.access_token ?? data.accessToken ?? data.token ?? '').trim()
+    const refreshToken = String(data.refresh_token ?? data.refreshToken ?? '').trim()
+    if (accessToken) {
+      pendingPureBLogins.delete(targetEnv)
+      return {
+        errCode: 0,
+        errMsg: '',
+        errDlt: '',
+        data: {
+          token: accessToken,
+          chatToken: accessToken,
+          refreshToken,
+          expireTime: parsePureBExpiresAt(data.expires_at ?? data.expiresAt),
+          userID: String(data.uuid ?? data.user_id ?? data.userID ?? '').trim(),
+          ...data
+        }
+      }
+    }
+  }
+
+  if (response.status === 201 || data.status || data.requires_email_otp || data.requires_totp || data.requires_whatsapp) {
+    const loginId = String(data.login_id ?? data.loginId ?? pending?.loginId ?? '').trim()
+    const loginToken = String(data.login_token ?? data.loginToken ?? pending?.loginToken ?? '').trim()
+    if (loginId && loginToken) {
+      pendingPureBLogins.set(targetEnv, {
+        loginId,
+        loginToken,
+        email: identifier,
+        requiresEmailOtp: data.requires_email_otp === true || String(data.status).toUpperCase() === 'EMAIL_OTP_REQUIRED',
+        requiresTotp: data.requires_totp === true || String(data.status).toUpperCase() === 'TOTP_REQUIRED',
+        requiresWhatsApp: data.requires_whatsapp === true || String(data.status).toUpperCase() === 'WHATSAPP_REQUIRED',
+        requiresDeviceProof: data.requires_device_proof === true || data.requiresDeviceProof === true
+      })
+      const verifyTypes = [
+        ...(data.requires_email_otp === true ? [VERIFY_TYPE_EMAIL] : []),
+        ...(data.requires_totp === true ? [VERIFY_TYPE_GOOGLE] : []),
+        ...(data.requires_whatsapp === true ? ['whatsapp'] : [])
+      ]
+      return {
+        errCode: 20016,
+        errMsg: '需要安全验证',
+        errDlt: '',
+        data: {} as LoginResult['data'],
+        verify: { email: identifier, verifiys: verifyTypes.length ? verifyTypes : ['email'] }
+      }
+    }
+  }
+
+  const normalized = normalizePureBAuthError(raw, response.status)
+  return {
+    errCode: normalized.errCode,
+    errMsg: normalized.errMsg,
+    errDlt: normalized.errDlt,
+    data: {} as LoginResult['data'],
+    captcha: parseCaptchaRequirement({
+      errCode: normalized.errCode,
+      errMsg: normalized.errMsg,
+      errDlt: normalized.errDlt,
+      data,
+      defaultAction: 'password_login'
+    }) ?? undefined
+  }
+}
+
+export interface PureBEmailCodeParams {
+  email: string
+  captchaProvider?: string
+  captchaToken?: string
+  captchaAction?: string
+}
+
+export interface PureBEmailCodeResult {
+  success: boolean
+  errCode?: number
+  errMsg?: string
+  captcha?: CaptchaRequirement
+}
+
+export async function sendPureBLoginEmailCode(
+  params: PureBEmailCodeParams,
+  targetEnv: EnvMode
+): Promise<PureBEmailCodeResult | null> {
+  const pending = pendingPureBLogins.get(targetEnv)
+  if (!pending) return null
+
+  const email = params.email.trim().toLowerCase()
+  if (email && pending.email.trim().toLowerCase() !== email) {
+    return { success: false, errCode: 400, errMsg: '验证邮箱与当前登录流程不一致' }
+  }
+
+  const body: Record<string, unknown> = {
+    login_token: pending.loginToken
+  }
+  if (params.captchaToken) {
+    body.captchaProvider = params.captchaProvider || 'turnstile'
+    body.captchaToken = params.captchaToken
+    if (params.captchaAction) body.captchaAction = params.captchaAction
+  }
+
+  const response = await pureBAuthRequest(`/v1/auth/login/${encodeURIComponent(pending.loginId)}/email/send-code`, body)
+  if (response.status === 404 || response.status === 405 || response.status === 501) return null
+  if (response.status >= 200 && response.status < 300) return { success: true }
+
+  const raw = response.data ?? {}
+  const data = normalizePureBAuthData(raw)
+  const normalized = normalizePureBAuthError(raw, response.status)
+  return {
+    success: false,
+    errCode: normalized.errCode,
+    errMsg: normalized.errMsg,
+    captcha: parseCaptchaRequirement({
+      errCode: normalized.errCode,
+      errMsg: normalized.errMsg,
+      errDlt: normalized.errDlt,
+      data,
+      defaultAction: 'login_send_code'
+    }) ?? undefined
+  }
+}
+
 export async function login(params: LoginParams): Promise<LoginResult> {
   const cfg = loadConfig()
   const targetEnv = params.envMode || cfg.envMode || 'prod'
+  const pureBResult = await tryPureBLogin(params, targetEnv)
+  if (pureBResult) return pureBResult
+
   const preset = ENV_PRESETS[targetEnv] || ENV_PRESETS.prod
   const envCached = cfg.envDomains?.[targetEnv]
   const targetBaseUrl =

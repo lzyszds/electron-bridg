@@ -328,11 +328,8 @@ function App() {
       const localOn = localStorage.getItem(LOCAL_ENABLED_KEY) === '1'
       if (localOn) {
         if (localLastUrl && isLocalUrl(localLastUrl)) {
-          try {
-            targetLocalBase = new URL(localLastUrl).origin
-          } catch {
-            // 忽略
-          }
+          // Keep the configured mount prefix (`/h5`) instead of reducing the
+          // local base to only its origin.
           targetUrl = localLastUrl
         }
         targetBase = targetLocalBase

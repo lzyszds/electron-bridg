@@ -22,6 +22,18 @@ export const VERIFY_TYPE_EMAIL = '1'
 /** 验证方式：2 = 谷歌验证器 */
 export const VERIFY_TYPE_GOOGLE = '2'
 
+/** 将旧数字编码与 Pure-B 语义值统一成弹窗使用的验证类型。 */
+export function normalizeVerifyType(value: unknown): string {
+  const normalized = String(value ?? '').trim().toLowerCase()
+  if (['1', 'email', 'email_otp', 'email-code', 'emailcode'].includes(normalized)) {
+    return VERIFY_TYPE_EMAIL
+  }
+  if (['2', 'google', 'totp', 'google_2fa', 'google2fa', 'google-code'].includes(normalized)) {
+    return VERIFY_TYPE_GOOGLE
+  }
+  return normalized
+}
+
 /** 登录场景请求邮箱验证码时使用的业务类型 */
 export const EMAIL_CODE_TYPE_LOGIN = 25
 
@@ -84,8 +96,12 @@ export const DEFAULT_VERIFY_TYPES: string[] = [VERIFY_TYPE_EMAIL]
 function extractVerifiys(text: string): string[] {
   const m = text.match(/["']?verifiys["']?\s*[:=]\s*(\[[^\]]*\]|["'][^"']*["']|\d[\d,\s|]*)/i)
   if (!m) return []
-  // 统一抽出数字并按出现顺序去重，兼容 "[1, 2]" 与 "1|2" 等写法
-  const types = m[1].match(/\d+/g) ?? []
+  const raw = m[1]
+  const types = raw
+    .replace(/[\[\]"']/g, '')
+    .split(/[\s,|;]+/)
+    .map(normalizeVerifyType)
+    .filter(Boolean)
   return Array.from(new Set(types))
 }
 
@@ -104,9 +120,9 @@ function extractEmail(text: string): string {
  */
 export function parseVerifyRequirement(errDlt?: string, fallbackEmail = ''): VerifyRequirement | null {
   if (!errDlt) return null
-  const verifiys = extractVerifiys(errDlt)
+  const verifiys = extractVerifiys(errDlt).map(normalizeVerifyType).filter(Boolean)
   if (verifiys.length === 0) return null
-  return { verifiys, email: extractEmail(errDlt) || fallbackEmail }
+  return { verifiys: Array.from(new Set(verifiys)), email: extractEmail(errDlt) || fallbackEmail }
 }
 
 /**

@@ -14,6 +14,8 @@ import {
   type BridgeApi,
   type HttpRequestPayload,
   type HttpResponseResult,
+  type PureBApiRequestPayload,
+  type PureBApiRequestResult,
   type SaveImagePayload,
   type UploadFilePayload,
   type UploadFileResult
@@ -163,6 +165,9 @@ const bridgeApi: BridgeApi = {
 
   httpRequest: (payload: HttpRequestPayload): Promise<HttpResponseResult> =>
     ipcRenderer.invoke(BRIDGE_CHANNELS.HTTP_REQUEST, payload),
+
+  purebApiRequest: (payload: PureBApiRequestPayload): Promise<PureBApiRequestResult> =>
+    ipcRenderer.invoke(BRIDGE_CHANNELS.PUREB_API_REQUEST, payload),
 
   selectFile: (allowList?: string[]): Promise<string | null> =>
     ipcRenderer.invoke(BRIDGE_CHANNELS.SELECT_FILE, allowList),

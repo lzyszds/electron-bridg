@@ -23,6 +23,8 @@ export const BRIDGE_CHANNELS = {
   ECO_USER_INFO: 'bridge:eco-user-info',
   OPEN_EXTERNAL: 'bridge:open-external',
   HTTP_REQUEST: 'bridge:http-request',
+  /** Pure-B apiRequest v2，独立于旧 proxy 通道 */
+  PUREB_API_REQUEST: 'bridge:pureb-api-request',
   SELECT_FILE: 'bridge:select-file',
   /** 选中本地文件后走「三步走」S3 预签名直传，返回可访问的图片 URL */
   UPLOAD_FILE: 'bridge:upload-file',
@@ -44,6 +46,36 @@ export interface HttpRequestPayload {
   params?: Record<string, unknown>
   header?: Record<string, string>
   body?: unknown
+}
+
+export type PureBAuthMode = 'bearer' | 'anonymous' | 'frozen_appeal'
+
+export interface PureBApiRequestPayload {
+  version: 2
+  method: string
+  path: string
+  params?: Record<string, unknown>
+  body?: unknown
+  auth?: PureBAuthMode
+  scope?: string
+  idempotencyKey?: string
+  headers?: Record<string, string>
+  timeoutMs?: number
+}
+
+export interface PureBApiRequestResult {
+  ok: boolean
+  httpStatus: number
+  body?: unknown
+  error?: {
+    code: string | number
+    errCode?: string | number
+    message: string
+    retryable: boolean
+    outcomeUnknown: boolean
+    idempotencyKey?: string
+    retryAfterMs?: number
+  }
 }
 
 /** saveImage handler 的请求载荷 */
@@ -164,6 +196,7 @@ export interface BridgeApi {
   }>
   openExternal: (url: string) => Promise<void>
   httpRequest: (payload: HttpRequestPayload) => Promise<HttpResponseResult>
+  purebApiRequest: (payload: PureBApiRequestPayload) => Promise<PureBApiRequestResult>
   selectFile: (allowList?: string[]) => Promise<string | null>
   uploadFile: (payload: UploadFilePayload) => Promise<UploadFileResult>
   saveImage: (payload: SaveImagePayload) => Promise<void>

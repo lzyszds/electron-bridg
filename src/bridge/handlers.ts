@@ -3,8 +3,12 @@ import { JsBridge } from './jsbridge'
 import { DEFAULT_PUB_KEY, type BridgeConfig, type ElectronWirePayload, type LogLevel } from './types'
 import { getDeviceProfile, type DevicePlatform } from './device-profiles'
 import { md5Hex } from '../lib/md5'
-import type { HttpResponseResult } from '../../electron/shared/bridge'
+import type {
+  HttpResponseResult,
+  PureBApiRequestPayload
+} from '../../electron/shared/bridge'
 import type { WsMessageEvent, WsStatusEvent } from '../../electron/shared/ws'
+import { PUREB_ROUTE_TABLE_VERSION } from '../../electron/shared/pureb-routes'
 
 /**
  * getAppInfo 回传的宿主 App 信息（H5 侧按 appName 区分品牌，必须严格对齐大小写）
@@ -19,7 +23,12 @@ const APP_INFO = {
   /** 宿主 App 版本号，带 v 前缀 */
   version: 'v2.0.01',
   /** 宿主 App 品牌名 */
-  appName: 'qqlink'
+  appName: 'qqlink',
+  bridge: {
+    apiRequest: true,
+    apiRequestVersion: 2,
+    routeTableVersion: PUREB_ROUTE_TABLE_VERSION
+  }
 } as const
 
 /**
@@ -660,6 +669,34 @@ export function registerHandlers(bridge: JsBridge, deps: HandlerDeps): void {
   mock('toServiceWebview')
   mock('refreshWalletCard')
   mock('settings')
+
+  // Pure-B apiRequest v2：独立通道，不改变旧 proxy 的路由、鉴权和加密行为。
+  bridge.registerHandler('apiRequest', async (rawPayload) => {
+    const payload =
+      rawPayload && typeof rawPayload === 'object' && 'data' in (rawPayload as Record<string, unknown>)
+        ? (rawPayload as { data?: unknown }).data
+        : rawPayload
+    const result = await window.bridge.purebApiRequest?.(payload as PureBApiRequestPayload)
+    if (!result) {
+      return {
+        httpStatus: 503,
+        code: 'BRIDGE_UNAVAILABLE',
+        message: 'Pure-B apiRequest bridge unavailable',
+        retryable: false,
+        outcomeUnknown: false
+      }
+    }
+    if (result.ok) return result.body
+    return {
+      httpStatus: result.httpStatus,
+      ...(result.error ?? {
+        code: 'PUREB_REQUEST_FAILED',
+        message: 'Pure-B request failed',
+        retryable: false,
+        outcomeUnknown: false
+      })
+    }
+  })
 
   // HTTP 代理：主进程转发（模拟 Flutter JsBridgeProxy 代发，含自动鉴权与签名）
   bridge.registerHandler('proxy', async (rawPayload) => {
